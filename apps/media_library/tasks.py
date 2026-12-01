@@ -13,6 +13,7 @@ from .services import (
     extract_image_metadata,
     extract_video_metadata,
     generate_image_thumbnail,
+    generate_pdf_thumbnail,
     generate_video_thumbnail,
     trim_video,
 )
@@ -38,6 +39,8 @@ def process_media_asset(asset_id):
             _process_image(asset)
         elif asset.media_type == MediaAsset.MediaType.VIDEO:
             _process_video(asset)
+        elif asset.media_type == MediaAsset.MediaType.DOCUMENT:
+            _process_document(asset)
         asset.processing_status = MediaAsset.ProcessingStatus.COMPLETED
         asset.save(update_fields=["processing_status", "width", "height", "duration", "thumbnail", "updated_at"])
     except ImageTooLargeError as exc:
@@ -90,6 +93,21 @@ def _process_video(asset):
     finally:
         import os
 
+        os.unlink(tmp_path)
+
+
+def _process_document(asset):
+    """Render the first page of a PDF as the asset's thumbnail."""
+    import os
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        download_to_path(asset.file, tmp_path)
+        thumbnail = generate_pdf_thumbnail(tmp_path)
+        if thumbnail:
+            asset.thumbnail.save(f"thumb_{asset.id}.jpg", thumbnail, save=False)
+    finally:
         os.unlink(tmp_path)
 
 

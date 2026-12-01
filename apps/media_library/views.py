@@ -15,12 +15,14 @@ from apps.members.decorators import require_org_role, require_permission
 
 from .models import MediaAsset, MediaFolder
 from .services import (
+    ORPHANED_MEDIA_MIN_AGE_DAYS,
     ProtectedAssetError,
     create_asset,
     create_folder,
     create_version,
     delete_asset,
     restore_version,
+    unused_assets,
 )
 from .tasks import process_image_edit, process_media_asset, process_video_trim
 from .validators import get_accepted_file_types
@@ -62,6 +64,10 @@ def library_index(request, workspace_id):
     starred = request.GET.get("starred")
     if starred == "1":
         qs = qs.filter(is_starred=True)
+
+    is_unused = request.GET.get("unused") == "1"
+    if is_unused:
+        qs = unused_assets(qs.filter(workspace=workspace))
 
     uploader = request.GET.get("uploader")
     if uploader:
@@ -116,6 +122,8 @@ def library_index(request, workspace_id):
         "current_type": file_type,
         "current_sort": sort,
         "is_starred": starred == "1",
+        "is_unused": is_unused,
+        "unused_cleanup_days": ORPHANED_MEDIA_MIN_AGE_DAYS,
         "file_types": MediaAsset.MediaType.choices,
         "accepted_file_types": get_accepted_file_types(),
         "max_bulk_upload": getattr(settings, "MEDIA_LIBRARY_MAX_BULK_UPLOAD", 50),

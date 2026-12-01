@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev gcc curl ffmpeg \
+    libpq-dev gcc curl ffmpeg poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node.js for Tailwind build

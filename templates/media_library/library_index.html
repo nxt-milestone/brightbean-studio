@@ -146,6 +146,14 @@
         Starred
       </a>
 
+      <!-- Unused -->
+      <a href="{% url 'media_library:index' workspace_id=workspace.id %}?unused=1"
+         class="ml-folder-item flex items-center gap-2 px-3 py-2 rounded-lg text-sm cursor-pointer {% if is_unused %}active{% endif %}"
+         title="Files no post, idea, or template uses">
+        <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+        Unused
+      </a>
+
       <div class="my-3 border-t" style="border-color: var(--surface-2, #F5F5F4);"></div>
 
       <!-- Folder tree -->
@@ -284,6 +292,13 @@
          @dragover.prevent="dragOver = true"
          @dragleave.self.prevent="dragOver = false"
          @drop.prevent="handleDrop($event)">
+
+      {% if is_unused %}
+      <div class="mb-4 px-4 py-3 rounded-xl border text-sm" style="border-color: var(--border, #E7E5E4); background: var(--surface-1, #FAFAF9); color: var(--text-secondary, #57534E);">
+        {% if page.paginator.count %}{{ page.paginator.count }} file{{ page.paginator.count|pluralize }} not used by any post, idea, or template.{% else %}No unused files.{% endif %}
+        Unused files are deleted automatically {{ unused_cleanup_days }} days after upload. Star a file to keep it.
+      </div>
+      {% endif %}
 
       <!-- Asset Grid -->
       <div id="asset-grid">
