@@ -399,8 +399,10 @@ def update(request, post_id: uuid.UUID, payload: UpdatePostRequest):
     _require_perm(request, "create_posts")  # mirrors composer's create-or-edit perm
     post = _get_workspace_post(request, post_id)
 
-    # Only allow updates while editable.
-    if not post.is_editable:
+    # Only allow updates while editable. One exception: a post in review may have its media replaced and
+    # nothing else (a person's save in our HyperFrames Studio); it stays in review, its approval history untouched.
+    media_only = set(payload.model_dump(exclude_none=True)) == {"media_asset_ids"}
+    if not post.is_editable and not (post.status == "pending_review" and media_only):
         raise HttpError(409, f"Post is not editable in status {post.status}.")
 
     # Re-timing a scheduled post is publish-budget behaviour: pushing
