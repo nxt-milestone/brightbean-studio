@@ -198,6 +198,28 @@ class TestReview:
         setup["client"].post(f"/api/v1/posts/{post['id']}/submit")
         assert _patch(setup, post["id"], tags=["x"]).status_code == 409
 
+    def test_media_replace_in_review_keeps_review(self, setup):
+        from apps.media_library.models import MediaAsset
+
+        post = _create(setup)
+        setup["client"].post(f"/api/v1/posts/{post['id']}/submit")
+        history = ApprovalAction.objects.filter(post_id=post["id"]).count()
+        image = MediaAsset.objects.create(
+            organization=setup["ws"].organization,
+            workspace=setup["ws"],
+            file="test/page.png",
+            filename="page.png",
+            media_type=MediaAsset.MediaType.IMAGE,
+            mime_type="image/png",
+        )
+        resp = _patch(setup, post["id"], media_asset_ids=[str(image.id)])
+        assert resp.status_code == 200, resp.content
+        assert resp.json()["status"] == "pending_review"
+        assert [m.media_asset_id for m in Post.objects.get(id=post["id"]).media_attachments.all()] == [image.id]
+        assert ApprovalAction.objects.filter(post_id=post["id"]).count() == history
+        # Media plus anything else is still refused in review.
+        assert _patch(setup, post["id"], media_asset_ids=[str(image.id)], caption="x").status_code == 409
+
 
 @pytest.mark.django_db
 class TestComments:
