@@ -13,9 +13,14 @@ Context: media_attachments, post, workspace.
         </div>
     </div>
     {% elif attachment.media_asset.media_type == "document" %}
-    <div class="w-full h-full bg-stone-100 flex items-center justify-center" title="{{ attachment.media_asset.filename }}">
+    <a href="{{ attachment.media_asset.file.url }}" target="_blank" rel="noopener" draggable="false"
+       class="w-full h-full bg-stone-100 flex items-center justify-center" title="Open {{ attachment.media_asset.filename }}">
+        {% if attachment.media_asset.thumbnail %}
+        <img src="{{ attachment.media_asset.thumbnail.url }}" alt="{{ attachment.media_asset.filename }}" class="object-top" draggable="false">
+        {% else %}
         <svg class="w-5 h-5 text-stone-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
-    </div>
+        {% endif %}
+    </a>
     {% elif attachment.media_asset.thumbnail %}
     <img src="{{ attachment.media_asset.thumbnail.url }}" alt="{{ attachment.alt_text|default:attachment.media_asset.filename }}">
     {% elif attachment.media_asset.file %}

@@ -4,6 +4,23 @@ Context: previews (list of dicts with account, title, caption, first_comment, ch
 {% endcomment %}
 
 {% if previews %}
+    {% for m in media_items %}{% if m.is_document and m.file_url %}
+    <a href="{{ m.file_url }}" target="_blank" rel="noopener"
+       class="preview-card flex items-center gap-3 p-2.5 hover:bg-stone-50 transition-colors" title="Open {{ m.filename }} in a new tab">
+        {% if m.url %}
+        <img src="{{ m.url }}" alt="" class="w-12 h-16 object-cover object-top rounded border border-stone-200 bg-white flex-shrink-0">
+        {% else %}
+        <div class="w-12 h-16 rounded border border-stone-200 bg-stone-50 flex items-center justify-center flex-shrink-0">
+            <svg class="w-5 h-5 text-stone-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
+        </div>
+        {% endif %}
+        <div class="min-w-0 flex-1">
+            <div class="text-[12px] font-semibold text-stone-800 truncate">{{ m.filename }}</div>
+            <div class="text-[11px] text-stone-500">Open PDF to read all pages</div>
+        </div>
+        <svg class="w-4 h-4 text-stone-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"/></svg>
+    </a>
+    {% endif %}{% endfor %}
     {% for p in previews %}
     <div class="preview-card" style="animation: slideUp 200ms {{ forloop.counter0|add:0 }}50ms cubic-bezier(0.16,1,0.3,1) both">
 

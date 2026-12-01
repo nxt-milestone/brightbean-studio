@@ -594,6 +594,37 @@ def generate_video_thumbnail(file_path):
                 os.unlink(thumb_path)
 
 
+def generate_pdf_thumbnail(file_path):
+    """Render the first page of a PDF to a JPEG thumbnail with poppler's pdftoppm."""
+    with tempfile.TemporaryDirectory(prefix="brightbean_pdfthumb_") as tmp_dir:
+        out_prefix = os.path.join(tmp_dir, "thumb")
+        try:
+            result = subprocess.run(
+                [
+                    "pdftoppm",
+                    "-f",
+                    "1",
+                    "-l",
+                    "1",
+                    "-singlefile",
+                    "-jpeg",
+                    "-scale-to",
+                    "600",
+                    str(file_path),
+                    out_prefix,
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            if result.returncode == 0:
+                with open(f"{out_prefix}.jpg", "rb") as f:
+                    return ContentFile(f.read(), name="thumbnail.jpg")
+            logger.warning("pdftoppm failed: %s", result.stderr.decode(errors="replace")[:500])
+        except Exception:
+            logger.exception("Failed to generate PDF thumbnail")
+    return None
+
+
 def extract_video_frames(source, timestamps, *, width=160, timeout=None):
     """Extract one JPEG per timestamp from a video using ffmpeg input-seeking.
 
@@ -741,7 +772,7 @@ def sweep_orphaned_media(
     """Detect and delete media assets not referenced by any post, idea, or template.
 
     Orphans are ``MediaAsset`` rows older than ``min_age_days`` that no foreign
-    key or JSON field points at. Shared by the ``cleanup_orphaned_media``
+    key or JSON field points at and that nobody starred (starring keeps a file). Shared by the ``cleanup_orphaned_media``
     management command and the recurring background task so the two never drift.
 
     Args:
@@ -761,10 +792,10 @@ def sweep_orphaned_media(
     cutoff = timezone.now() - timedelta(days=min_age_days)
     emit(f"Scanning assets older than {min_age_days} days (cutoff: {cutoff:%Y-%m-%d %H:%M})")
 
-    referenced = _fk_referenced_asset_ids() | _json_referenced_asset_ids()
+    referenced = referenced_asset_ids()
     emit(f"Referenced assets: {len(referenced)}")
 
-    orphaned_qs = MediaAsset.objects.filter(created_at__lt=cutoff).exclude(id__in=referenced)
+    orphaned_qs = unused_assets(MediaAsset.objects.filter(created_at__lt=cutoff), referenced=referenced)
     orphaned_ids = list(orphaned_qs.values_list("id", flat=True))
     total = len(orphaned_ids)
     total_bytes = orphaned_qs.aggregate(total=Sum("file_size"))["total"] or 0
@@ -811,6 +842,18 @@ def sweep_orphaned_media(
         f"{result['errors']} errors (of {total} orphaned)"
     )
     return result
+
+
+def referenced_asset_ids():
+    """IDs of every asset a post, idea, or template still points at."""
+    return _fk_referenced_asset_ids() | _json_referenced_asset_ids()
+
+
+def unused_assets(queryset, referenced=None):
+    """Narrow ``queryset`` to assets the orphan sweep may delete: unreferenced and not starred."""
+    if referenced is None:
+        referenced = referenced_asset_ids()
+    return queryset.exclude(id__in=referenced).filter(is_starred=False)
 
 
 def _fk_referenced_asset_ids():

@@ -787,22 +787,10 @@ def compose(request, workspace_id, post_id=None):
     media_items = []
     for att in media_attachments:
         asset = att.media_asset
-        media_items.append(
-            {
-                "url": asset.file.url if asset.file else "",
-                "is_video": asset.is_video,
-                "filename": asset.filename,
-            }
-        )
+        media_items.append(_preview_media_item(asset))
     if not media_items:
         for asset in pending_assets:
-            media_items.append(
-                {
-                    "url": asset.file.url if asset.file else "",
-                    "is_video": asset.is_video,
-                    "filename": asset.filename,
-                }
-            )
+            media_items.append(_preview_media_item(asset))
 
     # Resolve thumbnail/cover image URLs for per-account assets already saved
     thumb_ids = [
@@ -1481,13 +1469,7 @@ def preview(request, workspace_id):
             post_obj = Post.objects.get(id=post_id_str, workspace=workspace)
             for att in post_obj.media_attachments.select_related("media_asset").all():
                 asset = att.media_asset
-                media_items.append(
-                    {
-                        "url": asset.file.url if asset.file else "",
-                        "is_video": asset.is_video,
-                        "filename": asset.filename,
-                    }
-                )
+                media_items.append(_preview_media_item(asset))
         except Post.DoesNotExist:
             pass
 
@@ -1497,13 +1479,7 @@ def preview(request, workspace_id):
         pending_ids = request.session.get(session_key, [])
         if pending_ids:
             for asset in MediaAsset.objects.filter(id__in=pending_ids, workspace=workspace):
-                media_items.append(
-                    {
-                        "url": asset.file.url if asset.file else "",
-                        "is_video": asset.is_video,
-                        "filename": asset.filename,
-                    }
-                )
+                media_items.append(_preview_media_item(asset))
 
     return render(
         request,
@@ -2269,6 +2245,20 @@ def attach_pending_media(request, workspace_id):
     return response
 
 
+def _preview_media_item(asset):
+    """Media dict for the preview panel. A document previews as its first-page
+    thumbnail; ``file_url`` is the PDF itself, opened in a new tab to read it."""
+    file_url = asset.file.url if asset.file else ""
+    is_document = asset.media_type == MediaAsset.MediaType.DOCUMENT
+    return {
+        "url": (asset.thumbnail.url if asset.thumbnail else "") if is_document else file_url,
+        "file_url": file_url,
+        "is_video": asset.is_video,
+        "is_document": is_document,
+        "filename": asset.filename,
+    }
+
+
 def _attach_asset_for_composer(request, workspace, asset, post=None):
     """Attach an asset to a post, or queue it in the pending-media session.
 
@@ -2343,6 +2333,10 @@ def upload_media(request, workspace_id, post_id=None):
         file_size=uploaded_file.size,
         source="upload",
     )
+    if media_type == MediaAsset.MediaType.DOCUMENT:
+        from apps.media_library.tasks import process_media_asset
+
+        process_media_asset(str(asset.id))  # first-page thumbnail
 
     if post_id:
         post = get_object_or_404(Post, id=post_id, workspace=workspace)

@@ -22,12 +22,16 @@
           <source src="{{ asset.file.url }}" type="{{ asset.mime_type }}">
         </video>
       {% elif asset.file_type == 'document' %}
-        <div class="flex items-center justify-center py-16">
+        <a href="{{ asset.file.url }}" target="_blank" rel="noopener" class="flex items-center justify-center py-6" title="Open in a new tab">
           <div class="text-center">
+            {% if asset.thumbnail %}
+            <img src="{{ asset.thumbnail.url }}" alt="{{ asset.original_filename }}" class="max-h-64 mx-auto mb-2 border" style="border-color: var(--border, #E7E5E4);">
+            {% else %}
             <svg class="w-12 h-12 mx-auto mb-2" style="color: var(--text-ghost, #A8A29E);" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
-            <p class="text-xs font-medium" style="color: var(--text-secondary);">{{ asset.original_filename }}</p>
+            {% endif %}
+            <p class="text-xs font-medium" style="color: var(--text-secondary);">{{ asset.original_filename }} · Open ↗</p>
           </div>
-        </div>
+        </a>
       {% endif %}
     </div>
   </div>
