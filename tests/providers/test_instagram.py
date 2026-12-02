@@ -1530,7 +1530,9 @@ def test_music_and_the_ai_label_are_read_back_in_one_call():
         ),
     )
 
-    assert provider._request.call_args_list[3].kwargs["params"] == {"fields": "permalink,is_ai_generated,media_audio_type"}
+    assert provider._request.call_args_list[3].kwargs["params"] == {
+        "fields": "permalink,is_ai_generated,media_audio_type"
+    }
     assert result.extra["is_ai_generated"] is True
     assert result.extra["media_audio_type"] == "MUSIC"
 
@@ -1691,4 +1693,3 @@ def test_an_unreadable_permalink_is_none_and_does_not_fail_the_publish():
 
     assert result.platform_post_id == "media-1"
     assert result.extra["permalink"] is None
-
