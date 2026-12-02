@@ -583,6 +583,8 @@ class LinkedInProvider(SocialProvider):
             headers=LINKEDIN_HEADERS,
             json={
                 "actor": actor,
+                # Required: LinkedIn answers 422 "/object :: field is required" without it.
+                "object": post_id,
                 # Plain text on purpose: the Comments API is not little-format
                 # (mentions ride in a separate attributes[] array), so escaping
                 # would publish literal backslashes and shift mention offsets.
@@ -709,6 +711,7 @@ class LinkedInProvider(SocialProvider):
             headers=LINKEDIN_HEADERS,
             json={
                 "actor": actor,
+                "object": post_urn,
                 # Plain text, as in publish_comment above.
                 "message": {"text": text},
                 "parentComment": message_id,
