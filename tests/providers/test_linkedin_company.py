@@ -166,6 +166,7 @@ class TestFirstComment:
         assert get_args == ("GET", "https://api.linkedin.com/rest/posts/urn%3Ali%3Ashare%3A1")
         post_kwargs = mock_request.call_args_list[1].kwargs
         assert post_kwargs["json"]["actor"] == "urn:li:organization:98765"
+        assert post_kwargs["json"]["object"] == "urn:li:share:1"
         assert result.platform_comment_id == "urn:li:comment:(urn:li:share:1,2)"
 
     @patch.object(LinkedInCompanyProvider, "get_profile")
