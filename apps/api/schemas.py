@@ -378,6 +378,13 @@ class PlatformPostSummary(Schema):
     published_at: dt.datetime | None
     platform_post_id: str = ""
     publish_error: str = ""
+    permalink: str | None = Field(
+        None,
+        description=(
+            "Instagram only: the public URL of the published post (``https://www.instagram.com/p/<shortcode>/``), "
+            "read back from Meta after publishing. ``null`` when not readable."
+        ),
+    )
     is_ai_generated: bool | None = Field(
         None,
         description=(
@@ -409,6 +416,7 @@ class PlatformPostSummary(Schema):
             published_at=pp.published_at,
             platform_post_id=pp.platform_post_id or "",
             publish_error=pp.publish_error or "",
+            permalink=(pp.platform_extra or {}).get("permalink"),
             is_ai_generated=(pp.platform_extra or {}).get("is_ai_generated"),
             instagram=(pp.platform_extra or {}).get("instagram"),
             media_audio_type=(pp.platform_extra or {}).get("media_audio_type"),

@@ -1032,6 +1032,8 @@ IG_PUBLISHERS = [
 # only with one hides every extension check that looks at the whole URL.
 VIDEO_URL = "https://cdn.example/clip.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc"
 IMAGE_URL = "https://cdn.example/pic.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=def"
+# Meta's permalink uses the shortcode, not the media id; every publish reads it back.
+PERMALINK = "https://www.instagram.com/p/DEf4gH1jK/"
 
 
 def _publish(provider, **kwargs):
@@ -1041,6 +1043,7 @@ def _publish(provider, **kwargs):
             _resp({"id": "container-1"}),
             _resp({"status_code": "FINISHED"}),
             _resp({"id": "media-1"}),
+            _resp({"permalink": PERMALINK}),
         ]
     )
     kwargs.setdefault("extra", {"ig_user_id": "ig-1"})
@@ -1122,6 +1125,7 @@ def test_a_carousel_video_child_is_sent_as_a_video(make_provider, create_url):
             _resp({"id": "carousel-1"}),
             _resp({"status_code": "FINISHED"}),
             _resp({"id": "media-1"}),
+            _resp({"permalink": PERMALINK}),
         ]
     )
 
@@ -1209,6 +1213,7 @@ def test_a_carousel_child_follows_its_own_sniffed_type(make_provider, create_url
             _resp({"id": "carousel-1"}),
             _resp({"status_code": "FINISHED"}),
             _resp({"id": "media-1"}),
+            _resp({"permalink": PERMALINK}),
         ]
     )
 
@@ -1299,11 +1304,11 @@ def test_a_post_tagged_ki_generiert_carries_the_ai_label_and_reads_it_back(post_
     assert provider._request.call_args_list[0].kwargs["json"]["is_ai_generated"] is True
     readback = provider._request.call_args_list[3]
     assert readback.args == ("GET", "https://graph.facebook.com/v25.0/media-1")
-    assert readback.kwargs["params"] == {"fields": "is_ai_generated"}
+    assert readback.kwargs["params"] == {"fields": "permalink,is_ai_generated"}
     assert result.extra["is_ai_generated"] is True
 
 
-def test_a_post_without_the_tag_gets_no_label_and_no_readback():
+def test_a_post_without_the_tag_gets_no_label_and_only_the_permalink_readback():
     provider = InstagramProvider(IG_CREDS)
 
     result = _publish(
@@ -1314,7 +1319,7 @@ def test_a_post_without_the_tag_gets_no_label_and_no_readback():
     )
 
     assert "is_ai_generated" not in provider._request.call_args_list[0].kwargs["json"]
-    assert provider._request.call_count == 3
+    assert provider._request.call_count == 4
     assert "is_ai_generated" not in result.extra
 
 
@@ -1385,6 +1390,8 @@ def test_the_api_shows_the_ai_label_read_back_into_platform_extra():
     assert PlatformPostSummary.from_platform_post(child({"is_ai_generated": True})).is_ai_generated is True
     assert PlatformPostSummary.from_platform_post(child({"is_ai_generated": False})).is_ai_generated is False
     assert PlatformPostSummary.from_platform_post(child(None)).is_ai_generated is None
+    assert PlatformPostSummary.from_platform_post(child({"permalink": PERMALINK})).permalink == PERMALINK
+    assert PlatformPostSummary.from_platform_post(child(None)).permalink is None
 
 
 # Reel watch time
@@ -1432,8 +1439,7 @@ REEL_MUSIC = {"audio_id": "587784541076604", "audio_volume": 80, "video_volume":
 def _publish_reel(options, *, readback=None, cover_url=None, **kwargs):
     provider = InstagramProvider(IG_CREDS)
     exchange = [_resp({"id": "container-1"}), _resp({"status_code": "FINISHED"}), _resp({"id": "media-1"})]
-    if readback is not None:
-        exchange.append(readback)
+    exchange.append(readback if readback is not None else _resp({"permalink": PERMALINK}))
     provider._request = MagicMock(side_effect=exchange)
     extra = {"ig_user_id": "ig-1", "instagram": options}
     if cover_url:
@@ -1466,14 +1472,14 @@ def test_music_without_volumes_sends_only_the_audio_id():
     assert json.loads(provider._request.call_args_list[0].kwargs["json"]["audio_configuration"]) == {"audio_id": "42"}
 
 
-def test_a_cover_frame_alone_needs_no_readback():
+def test_a_cover_frame_alone_reads_back_only_the_permalink():
     provider, result = _publish_reel({"thumb_offset": 0})
 
     payload = provider._request.call_args_list[0].kwargs["json"]
     assert payload["thumb_offset"] == 0
     assert "audio_configuration" not in payload
     assert "cover_url" not in payload
-    assert provider._request.call_count == 3
+    assert provider._request.call_count == 4
     assert "media_audio_type" not in result.extra
 
 
@@ -1499,7 +1505,7 @@ def test_music_reads_back_media_audio_type_without_failing_the_publish(readback,
 
     call_ = provider._request.call_args_list[3]
     assert call_.args == ("GET", "https://graph.facebook.com/v25.0/media-1")
-    assert call_.kwargs["params"] == {"fields": "media_audio_type"}
+    assert call_.kwargs["params"] == {"fields": "permalink,media_audio_type"}
     assert result.platform_post_id == "media-1"
     assert result.extra["media_audio_type"] == expected
 
@@ -1524,7 +1530,9 @@ def test_music_and_the_ai_label_are_read_back_in_one_call():
         ),
     )
 
-    assert provider._request.call_args_list[3].kwargs["params"] == {"fields": "is_ai_generated,media_audio_type"}
+    assert provider._request.call_args_list[3].kwargs["params"] == {
+        "fields": "permalink,is_ai_generated,media_audio_type"
+    }
     assert result.extra["is_ai_generated"] is True
     assert result.extra["media_audio_type"] == "MUSIC"
 
@@ -1633,6 +1641,7 @@ def test_each_carousel_image_carries_its_own_alt_text(make_provider, create_url)
             _resp({"id": "carousel-1"}),
             _resp({"status_code": "FINISHED"}),
             _resp({"id": "media-1"}),
+            _resp({"permalink": PERMALINK}),
         ]
     )
 
@@ -1650,3 +1659,37 @@ def test_each_carousel_image_carries_its_own_alt_text(make_provider, create_url)
     assert first == {"is_carousel_item": True, "image_url": IMAGE_URL, "alt_text": "Seite eins"}
     assert second == {"is_carousel_item": True, "image_url": IMAGE_URL}
     assert third == {"is_carousel_item": True, "media_type": "VIDEO", "video_url": VIDEO_URL}
+
+
+# Public link (permalink)
+# ----------------------------------------------------------------------
+
+
+def test_a_published_post_carries_meta_s_permalink():
+    provider = InstagramProvider(IG_CREDS)
+
+    result = _publish(provider, media_urls=[IMAGE_URL], post_type=PostType.IMAGE)
+
+    readback = provider._request.call_args_list[3]
+    assert readback.args == ("GET", "https://graph.facebook.com/v25.0/media-1")
+    assert readback.kwargs["params"] == {"fields": "permalink"}
+    assert result.extra["permalink"] == PERMALINK
+
+
+def test_an_unreadable_permalink_is_none_and_does_not_fail_the_publish():
+    provider = InstagramProvider(IG_CREDS)
+    provider._request = MagicMock(
+        side_effect=[
+            _resp({"id": "container-1"}),
+            _resp({"status_code": "FINISHED"}),
+            _resp({"id": "media-1"}),
+            APIError("boom", status_code=500, platform="Instagram"),
+        ]
+    )
+
+    result = provider.publish_post(
+        "token", PublishContent(media_urls=[IMAGE_URL], post_type=PostType.IMAGE, extra={"ig_user_id": "ig-1"})
+    )
+
+    assert result.platform_post_id == "media-1"
+    assert result.extra["permalink"] is None
