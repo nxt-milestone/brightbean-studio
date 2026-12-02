@@ -359,13 +359,13 @@ class InstagramProvider(SocialProvider):
         else:
             result = self._publish_single(access_token, ig_user_id, content)
         # Stored in the post's platform_extra, so a reviewer can see what Meta made of it.
-        readback: dict[str, type] = {}
+        # The permalink is always read: the shortcode in it cannot be derived from the media id.
+        readback: dict[str, type] = {"permalink": str}
         if _is_ai_generated(content):
             readback["is_ai_generated"] = bool
         if _reel_options(content).get("audio_id"):
             readback["media_audio_type"] = str
-        if readback:
-            result.extra.update(self._read_back(access_token, result.platform_post_id, readback))
+        result.extra.update(self._read_back(access_token, result.platform_post_id, readback))
         return result
 
     def _read_back(self, access_token: str, media_id: str, fields: dict[str, type]) -> dict:
