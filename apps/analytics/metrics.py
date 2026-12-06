@@ -48,7 +48,8 @@ PLATFORM_METRICS: dict[str, list[str]] = {
     # FB post insights: media views, unique media views, reactions, comments, shares, clicks.
     "facebook": ["views", "reach", "reactions", "comments", "shares", "clicks", "follows", "engagement"],
     # LinkedIn share statistics: impressions, reactions, comments, reposts, clicks, engagement.
-    "linkedin_company": ["impressions", "reactions", "comments", "reposts", "clicks", "follows", "engagement"],
+    # ``followers`` (daily total from networkSizes), not ``follows``: LinkedIn's daily gains lag two days.
+    "linkedin_company": ["impressions", "reactions", "comments", "reposts", "clicks", "followers", "engagement"],
     # LinkedIn Personal: only socialActions counts (no impressions/reach per API).
     "linkedin_personal": ["likes", "comments", "shares"],
     # YouTube Analytics: views, watch_time, avg_view_pct, likes, comments, shares, subscribers gained.

@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
+from .exceptions import APIError
 from .linkedin import API_BASE, LINKEDIN_HEADERS, LinkedInProvider, _encode_urn
 from .types import AccountMetrics, AccountProfile, PostMetrics
 
@@ -90,8 +91,7 @@ class LinkedInCompanyProvider(LinkedInProvider):
 
         The sync asks one day at a time (start 00:00, end 23:59:59.999); LinkedIn's
         end is exclusive, so it is rounded up to the next whole second. Only the
-        last 12 months are available. ``followers`` stays ``None``: the share
-        statistics have no follower total.
+        last 12 months are available. ``followers`` is the page's current total.
         """
         start, end = date_range
         start_ms = int(start.timestamp() * 1000)
@@ -102,10 +102,31 @@ class LinkedInCompanyProvider(LinkedInProvider):
         )
         totals = [e.get("totalShareStatistics", {}) for e in elements]
         return AccountMetrics(
-            followers=None,
+            followers=self._follower_total(access_token),
             impressions=sum(t.get("impressionCount", 0) for t in totals),
             extra={"raw_statistics": totals},
         )
+
+    def _follower_total(self, access_token: str) -> int | None:
+        """The page's current follower count (``networkSizes``), or ``None`` if LinkedIn refuses.
+
+        A live total, not a daily figure: the sync stores it on the day it runs. Daily
+        follower gains exist too, but LinkedIn only reports them up to two days back and
+        the sync never revisits a day it has stored. ``None`` keeps a failed fetch from
+        costing the day's impressions.
+        """
+        try:
+            resp = self._request(
+                "GET",
+                f"{API_BASE}/rest/networkSizes/{_encode_urn(self._org_urn())}?edgeType=COMPANY_FOLLOWED_BY_MEMBER",
+                access_token=access_token,
+                headers=LINKEDIN_HEADERS,
+            )
+        except APIError as exc:
+            logger.warning("LinkedIn follower count failed: %s", exc)
+            return None
+        size = resp.json().get("firstDegreeSize")
+        return int(size) if size is not None else None
 
     def _comment_actor(self, access_token: str, post_id: str) -> str:
         """Comment as the page that authored the post, not as the admin who connected it.
