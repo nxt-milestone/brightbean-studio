@@ -7,9 +7,11 @@ pick one, and publishes to that Company Page via the organization URN.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta
+from urllib.parse import quote
 
 from .linkedin import API_BASE, LINKEDIN_HEADERS, LinkedInProvider, _encode_urn
-from .types import AccountProfile
+from .types import AccountMetrics, AccountProfile, PostMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,75 @@ class LinkedInCompanyProvider(LinkedInProvider):
             # 403 partnerApiSocialActions.CREATE on the first comment.
             "w_organization_social_feed",
         ]
+
+    # ------------------------------------------------------------------
+    # Analytics (organizationalEntityShareStatistics, needs rw_organization_admin)
+    # ------------------------------------------------------------------
+
+    def _org_urn(self) -> str:
+        """The page's organization URN; the analytics sync passes its id as ``organization_id``."""
+        org_id = self.credentials.get("organization_id")
+        if not org_id:
+            raise ValueError("LinkedIn Company Page analytics need the organization_id credential")
+        return f"urn:li:organization:{org_id}"
+
+    def _share_statistics(self, access_token: str, extra_query: str) -> list[dict]:
+        # Built by hand: Rest.li 2.0 wants List(...) and (...) literal and only the URNs
+        # percent-encoded, which httpx's params encoding would not keep.
+        query = f"q=organizationalEntity&organizationalEntity={quote(self._org_urn(), safe='')}&{extra_query}"
+        resp = self._request(
+            "GET",
+            f"{API_BASE}/rest/organizationalEntityShareStatistics?{query}",
+            access_token=access_token,
+            headers=LINKEDIN_HEADERS,
+        )
+        return resp.json().get("elements", [])
+
+    def get_post_metrics(self, access_token: str, post_id: str) -> PostMetrics:
+        """Lifetime statistics of one page post.
+
+        LinkedIn wants the organization and the post in its own parameter:
+        ``shares=List(urn)`` for ``urn:li:share``, ``ugcPosts[0]=urn`` for
+        ``urn:li:ugcPost``. A post missing from ``elements`` had no activity yet.
+        """
+        encoded = quote(post_id, safe="")
+        is_ugc = post_id.startswith("urn:li:ugcPost:")
+        extra_query = f"ugcPosts[0]={encoded}" if is_ugc else f"shares=List({encoded})"
+        elements = self._share_statistics(access_token, extra_query)
+        if not elements:
+            return PostMetrics(extra={"raw_statistics": {}})
+        stats = elements[0].get("totalShareStatistics", {})
+        return PostMetrics(
+            impressions=stats.get("impressionCount", 0),
+            engagements=stats.get("engagementCount", 0),
+            likes=stats.get("likeCount", 0),
+            comments=stats.get("commentCount", 0),
+            shares=stats.get("shareCount", 0),
+            clicks=stats.get("clickCount", 0),
+            extra={"raw_statistics": stats},
+        )
+
+    def get_account_metrics(self, access_token: str, date_range: tuple[datetime, datetime]) -> AccountMetrics:
+        """Organic impressions of all page posts in ``date_range``, from LinkedIn's daily statistics.
+
+        The sync asks one day at a time (start 00:00, end 23:59:59.999); LinkedIn's
+        end is exclusive, so it is rounded up to the next whole second. Only the
+        last 12 months are available. ``followers`` stays ``None``: the share
+        statistics have no follower total.
+        """
+        start, end = date_range
+        start_ms = int(start.timestamp() * 1000)
+        end_ms = int((end.replace(microsecond=0) + timedelta(seconds=1)).timestamp() * 1000)
+        elements = self._share_statistics(
+            access_token,
+            f"timeIntervals=(timeRange:(start:{start_ms},end:{end_ms}),timeGranularityType:DAY)",
+        )
+        totals = [e.get("totalShareStatistics", {}) for e in elements]
+        return AccountMetrics(
+            followers=None,
+            impressions=sum(t.get("impressionCount", 0) for t in totals),
+            extra={"raw_statistics": totals},
+        )
 
     def _comment_actor(self, access_token: str, post_id: str) -> str:
         """Comment as the page that authored the post, not as the admin who connected it.

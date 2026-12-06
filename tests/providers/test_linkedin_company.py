@@ -180,3 +180,83 @@ class TestFirstComment:
         LinkedInCompanyProvider().publish_comment("token", "urn:li:share:1", "hi")
 
         assert mock_request.call_args_list[1].kwargs["json"]["actor"] == "urn:li:person:abc"
+
+
+class TestShareStatistics:
+    """organizationalEntityShareStatistics: organization in every query, Rest.li 2.0 post lists."""
+
+    def _provider(self, **extra):
+        return LinkedInCompanyProvider({"client_id": "id", "client_secret": "secret", **extra})
+
+    @patch.object(LinkedInCompanyProvider, "_request")
+    def test_share_post_uses_list_syntax_and_the_organization(self, mock_request):
+        mock_request.return_value = _make_response(
+            {
+                "elements": [
+                    {
+                        "totalShareStatistics": {
+                            "impressionCount": 580,
+                            "clickCount": 62,
+                            "likeCount": 4,
+                            "shareCount": 1,
+                        }
+                    }
+                ]
+            }
+        )
+        metrics = self._provider(organization_id="98765").get_post_metrics("tok", "urn:li:share:111")
+        url = mock_request.call_args.args[1]
+        assert "organizationalEntity=urn%3Ali%3Aorganization%3A98765" in url
+        assert "shares=List(urn%3Ali%3Ashare%3A111)" in url
+        assert mock_request.call_args.kwargs.get("params") is None
+        assert (metrics.impressions, metrics.clicks, metrics.likes, metrics.shares) == (580, 62, 4, 1)
+
+    @patch.object(LinkedInCompanyProvider, "_request")
+    def test_ugc_post_uses_indexed_ugcposts(self, mock_request):
+        mock_request.return_value = _make_response({"elements": []})
+        metrics = self._provider(organization_id="98765").get_post_metrics("tok", "urn:li:ugcPost:222")
+        url = mock_request.call_args.args[1]
+        assert "ugcPosts[0]=urn%3Ali%3AugcPost%3A222" in url
+        assert "shares=" not in url
+        assert metrics.impressions == 0  # no activity yet: LinkedIn leaves the post out
+
+    @patch.object(LinkedInCompanyProvider, "_request")
+    def test_account_metrics_ask_one_utc_day(self, mock_request):
+        from datetime import UTC, datetime, time
+
+        mock_request.return_value = _make_response(
+            {
+                "elements": [
+                    {"totalShareStatistics": {"impressionCount": 120}},
+                    {"totalShareStatistics": {"impressionCount": 30}},
+                ]
+            }
+        )
+        day = datetime(2026, 12, 2, tzinfo=UTC).date()
+        start = datetime.combine(day, time.min, tzinfo=UTC)
+        end = datetime.combine(day, time.max, tzinfo=UTC)
+        metrics = self._provider(organization_id="98765").get_account_metrics("tok", (start, end))
+        url = mock_request.call_args.args[1]
+        assert "timeIntervals=(timeRange:(start:1796169600000,end:1796256000000),timeGranularityType:DAY)" in url
+        assert "organizationalEntity=urn%3Ali%3Aorganization%3A98765" in url
+        assert metrics.impressions == 150
+        assert metrics.followers is None
+
+    def test_without_organization_id_it_refuses(self):
+        import pytest
+
+        with pytest.raises(ValueError):
+            self._provider().get_post_metrics("tok", "urn:li:share:1")
+
+
+def test_publish_credentials_carry_the_organization_id():
+    from types import SimpleNamespace
+
+    from apps.publisher import engine
+
+    account = SimpleNamespace(
+        platform="linkedin_company", account_platform_id="98765", workspace=SimpleNamespace(organization_id=1)
+    )
+    with patch.object(engine, "resolve_platform_credentials", return_value={"client_id": "id"}):
+        creds = engine._resolve_publish_credentials(account)
+    assert creds["organization_id"] == "98765"
