@@ -76,6 +76,34 @@ def test_account_bundle_prefers_fresher_post_fallback_for_content_metrics(facebo
 
 
 @pytest.mark.django_db
+def test_linkedin_account_rows_win_over_fresher_post_totals(workspace):
+    """LinkedIn's daily page impressions are real; a fresher post total must not replace them."""
+    from apps.analytics.models import AccountInsightsSnapshot, PostInsightsSnapshot
+    from apps.analytics.services import account_analytics_bundle
+
+    account = SocialAccount.objects.create(
+        workspace=workspace,
+        platform="linkedin_company",
+        account_platform_id="42906014",
+        account_name="Page",
+        oauth_access_token="token",
+        connection_status=SocialAccount.ConnectionStatus.CONNECTED,
+    )
+    today = timezone.now().date()
+    platform_post = _published_platform_post(account)
+    account_row = AccountInsightsSnapshot.objects.create(
+        social_account=account, metric_key="impressions", date=today, value=36
+    )
+    AccountInsightsSnapshot.objects.filter(id=account_row.id).update(captured_at=timezone.now() - timedelta(hours=2))
+    PostInsightsSnapshot.objects.create(platform_post=platform_post, metric_key="impressions", date=today, value=236)
+
+    bundle = account_analytics_bundle(account, 7)
+
+    assert bundle["series_map"]["impressions"][-1] == 36
+    assert "impressions" not in bundle["estimated_metrics"]
+
+
+@pytest.mark.django_db
 def test_account_bundle_keeps_account_reach_instead_of_summing_post_reach(facebook_account):
     from apps.analytics.models import AccountInsightsSnapshot, PostInsightsSnapshot
     from apps.analytics.services import account_analytics_bundle
