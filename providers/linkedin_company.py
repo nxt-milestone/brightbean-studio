@@ -63,12 +63,14 @@ class LinkedInCompanyProvider(LinkedInProvider):
         """Lifetime statistics of one page post.
 
         LinkedIn wants the organization and the post in its own parameter:
-        ``shares=List(urn)`` for ``urn:li:share``, ``ugcPosts[0]=urn`` for
-        ``urn:li:ugcPost``. A post missing from ``elements`` had no activity yet.
+        ``shares=List(urn)`` for ``urn:li:share``, ``ugcPosts=List(urn)`` for
+        ``urn:li:ugcPost``. The ``ugcPosts[0]=`` form in LinkedIn's docs is
+        refused with QUERY_PARAM_NOT_ALLOWED under Rest.li 2.0 (seen 2026-12-06).
+        A post missing from ``elements`` had no activity yet.
         """
         encoded = quote(post_id, safe="")
-        is_ugc = post_id.startswith("urn:li:ugcPost:")
-        extra_query = f"ugcPosts[0]={encoded}" if is_ugc else f"shares=List({encoded})"
+        param = "ugcPosts" if post_id.startswith("urn:li:ugcPost:") else "shares"
+        extra_query = f"{param}=List({encoded})"
         elements = self._share_statistics(access_token, extra_query)
         if not elements:
             return PostMetrics(extra={"raw_statistics": {}})

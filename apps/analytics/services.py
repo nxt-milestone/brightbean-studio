@@ -115,6 +115,11 @@ def unavailable_reason(platform: str, enabled_platforms: list[str] | None = None
     return verdict.message if verdict else None
 
 
+# Platforms whose account-level rows are a real daily series from the platform: when such
+# rows exist they are shown even if per-post snapshots are fresher.
+_ACCOUNT_SERIES_AUTHORITATIVE = frozenset({"linkedin_company"})
+
+
 def _supports_post_fallback(metric_key: str) -> bool:
     """Which metric keys can be derived by summing per-post deltas.
 
@@ -314,8 +319,13 @@ def account_analytics_bundle(account: SocialAccount, days: int) -> dict[str, Any
         if not observed:
             continue
         account_captured = captured_by_metric.get(m)
+        # LinkedIn's account rows are the platform's own daily figures; summed post totals would smear them.
+        fresher_posts_win = account.platform not in _ACCOUNT_SERIES_AUTHORITATIVE
         should_use_fallback = m not in metrics_with_account_data or (
-            fallback_captured is not None and account_captured is not None and fallback_captured > account_captured
+            fresher_posts_win
+            and fallback_captured is not None
+            and account_captured is not None
+            and fallback_captured > account_captured
         )
         if should_use_fallback:
             by_metric[m].update(daily)

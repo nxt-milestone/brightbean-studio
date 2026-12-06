@@ -212,11 +212,11 @@ class TestShareStatistics:
         assert (metrics.impressions, metrics.clicks, metrics.likes, metrics.shares) == (580, 62, 4, 1)
 
     @patch.object(LinkedInCompanyProvider, "_request")
-    def test_ugc_post_uses_indexed_ugcposts(self, mock_request):
+    def test_ugc_post_uses_list_syntax_too(self, mock_request):
         mock_request.return_value = _make_response({"elements": []})
         metrics = self._provider(organization_id="98765").get_post_metrics("tok", "urn:li:ugcPost:222")
         url = mock_request.call_args.args[1]
-        assert "ugcPosts[0]=urn%3Ali%3AugcPost%3A222" in url
+        assert "ugcPosts=List(urn%3Ali%3AugcPost%3A222)" in url
         assert "shares=" not in url
         assert metrics.impressions == 0  # no activity yet: LinkedIn leaves the post out
 
