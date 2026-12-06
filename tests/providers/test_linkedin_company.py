@@ -235,11 +235,32 @@ class TestShareStatistics:
         day = datetime(2026, 12, 2, tzinfo=UTC).date()
         start = datetime.combine(day, time.min, tzinfo=UTC)
         end = datetime.combine(day, time.max, tzinfo=UTC)
+        mock_request.side_effect = [mock_request.return_value, _make_response({"firstDegreeSize": 57})]
         metrics = self._provider(organization_id="98765").get_account_metrics("tok", (start, end))
-        url = mock_request.call_args.args[1]
+        url = mock_request.call_args_list[0].args[1]
+        assert (
+            mock_request.call_args_list[1]
+            .args[1]
+            .endswith("/rest/networkSizes/urn%3Ali%3Aorganization%3A98765?edgeType=COMPANY_FOLLOWED_BY_MEMBER")
+        )
         assert "timeIntervals=(timeRange:(start:1796169600000,end:1796256000000),timeGranularityType:DAY)" in url
         assert "organizationalEntity=urn%3Ali%3Aorganization%3A98765" in url
         assert metrics.impressions == 150
+        assert metrics.followers == 57
+
+    @patch.object(LinkedInCompanyProvider, "_request")
+    def test_a_refused_follower_count_keeps_the_impressions(self, mock_request):
+        from datetime import UTC, datetime
+
+        from providers.exceptions import APIError
+
+        mock_request.side_effect = [
+            _make_response({"elements": [{"totalShareStatistics": {"impressionCount": 12}}]}),
+            APIError("403", status_code=403),
+        ]
+        day = datetime(2026, 12, 6, tzinfo=UTC)
+        metrics = self._provider(organization_id="98765").get_account_metrics("tok", (day, day))
+        assert metrics.impressions == 12
         assert metrics.followers is None
 
     def test_without_organization_id_it_refuses(self):

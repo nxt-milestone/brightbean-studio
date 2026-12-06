@@ -345,7 +345,7 @@ class TestAccountMetricsPersistence:
 
         metrics = AccountMetrics(followers=42)
 
-        for platform in ("facebook", "linkedin_company", "tiktok"):
+        for platform in ("facebook", "tiktok"):
             out = _account_metrics_to_dict(metrics, platform)
             assert "followers" not in out, f"unexpected followers leak for {platform}"
 
