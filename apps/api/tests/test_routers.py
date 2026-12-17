@@ -740,6 +740,16 @@ class TestProposedPublishAt:
         assert r.status_code == 200, r.content
         assert r.json()["proposed_publish_at"] == self._WHEN
 
+    def test_patch_null_clears_proposed_and_omitting_keeps_it(self, client_with_token, social_account):
+        pid = self._create_draft(client_with_token, social_account, proposed_publish_at=self._WHEN).json()["id"]
+        patch = lambda body: client_with_token.patch(  # noqa: E731
+            f"/api/v1/posts/{pid}", data=json.dumps(body), content_type="application/json"
+        )
+        assert patch({"caption": "neu"}).json()["proposed_publish_at"] == self._WHEN
+        r = patch({"proposed_publish_at": None})
+        assert r.status_code == 200, r.content
+        assert r.json()["proposed_publish_at"] is None
+
     def test_schedule_route_clears_proposed(self, client_with_token, social_account):
         pid = self._create_draft(client_with_token, social_account, proposed_publish_at=self._WHEN).json()["id"]
         when = (timezone.now() + timedelta(hours=3)).isoformat()
