@@ -304,7 +304,33 @@ class LinkedInProvider(SocialProvider):
         )
 
     def _publish_image_post(self, access_token: str, author: str, content: PublishContent) -> PublishResult:
-        # Step 1: initialize upload
+        # Prefer local files to avoid an extra network hop.
+        sources = content.media_files or content.media_urls
+        image_urns = [self._upload_image(access_token, author, source) for source in sources]
+
+        body = self._build_post_body(author, content.text)
+        images = [{"id": urn} for urn in image_urns]
+        for i, image in enumerate(images):
+            if content.alt_text(i):
+                image["altText"] = content.alt_text(i)
+        # A single "media" entry renders only that image; 2-20 need "multiImage".
+        body["content"] = {"multiImage": {"images": images}} if len(images) > 1 else {"media": images[0]}
+
+        resp = self._request(
+            "POST",
+            f"{API_BASE}/rest/posts",
+            access_token=access_token,
+            headers=LINKEDIN_HEADERS,
+            json=body,
+        )
+        post_urn = resp.headers.get("x-restli-id", "")
+        return PublishResult(
+            platform_post_id=post_urn,
+            url=self._post_urn_to_url(post_urn),
+            extra={"urn": post_urn, "image_urn": image_urns[0], "image_urns": image_urns},
+        )
+
+    def _upload_image(self, access_token: str, author: str, source: str) -> str:
         init_resp = self._request(
             "POST",
             f"{API_BASE}/rest/images",
@@ -328,33 +354,8 @@ class LinkedInProvider(SocialProvider):
                 raw_response=init_data,
             )
 
-        # Step 2: upload image binary (prefer local file to avoid extra network hop)
-        image_source = content.media_files[0] if content.media_files else content.media_urls[0]
-        self._upload_binary(access_token, upload_url, image_source)
-
-        # Step 3: create post with image
-        body = self._build_post_body(author, content.text)
-        body["content"] = {
-            "media": {
-                "id": image_urn,
-            }
-        }
-        if content.alt_text(0):
-            body["content"]["media"]["altText"] = content.alt_text(0)
-
-        resp = self._request(
-            "POST",
-            f"{API_BASE}/rest/posts",
-            access_token=access_token,
-            headers=LINKEDIN_HEADERS,
-            json=body,
-        )
-        post_urn = resp.headers.get("x-restli-id", "")
-        return PublishResult(
-            platform_post_id=post_urn,
-            url=self._post_urn_to_url(post_urn),
-            extra={"urn": post_urn, "image_urn": image_urn},
-        )
+        self._upload_binary(access_token, upload_url, source)
+        return image_urn
 
     def _publish_video_post(self, access_token: str, author: str, content: PublishContent) -> PublishResult:
         # LinkedIn's Videos REST API: init with fileSizeBytes -> PUT each chunk from
