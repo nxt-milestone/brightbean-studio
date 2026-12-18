@@ -1774,8 +1774,10 @@ def _update_post(args: dict, context: dict[str, Any]) -> dict:
         update_fields = [f for f in _UPDATE_TEXT_FIELDS if f in args]
         for field in update_fields:
             setattr(post, field, args[field])
-        if args.get("proposed_publish_at") is not None:
-            post.proposed_publish_at = _parse_iso_datetime(args["proposed_publish_at"], "proposed_publish_at")
+        if "proposed_publish_at" in args:
+            # null clears the suggestion, so a dropped draft leaves the calendar.
+            raw = args["proposed_publish_at"]
+            post.proposed_publish_at = None if raw is None else _parse_iso_datetime(raw, "proposed_publish_at")
             update_fields.append("proposed_publish_at")
         if tags is not None:
             post.tags = tags
@@ -1812,7 +1814,10 @@ register_tool(
                 "title": {"type": "string", "maxLength": 255},
                 "first_comment": {"type": "string", "maxLength": 10000},
                 "internal_notes": {"type": "string", "maxLength": 10000},
-                "proposed_publish_at": {"type": "string", "description": "ISO-8601 UTC suggested publish time."},
+                "proposed_publish_at": {
+                    "type": ["string", "null"],
+                    "description": "ISO-8601 UTC suggested publish time; null clears it.",
+                },
                 "tags": {
                     "type": "array",
                     "items": {"type": "string", "maxLength": 100},

@@ -503,10 +503,11 @@ def update(request, post_id: uuid.UUID, payload: UpdatePostRequest):
             scheduled_children.update(scheduled_at=payload.scheduled_at, updated_at=_tz.now())
             post.scheduled_at = payload.scheduled_at
             update_fields.append("scheduled_at")
-        if payload.proposed_publish_at is not None:
-            # Draft-stage suggestion; null is a no-op, consistent with the
-            # other PATCH fields. Not gated on publish_directly — it never
-            # reaches the publisher.
+        if payload.proposed_publish_at is not None or (
+            "proposed_publish_at" in payload.model_fields_set and post.is_editable
+        ):
+            # Draft-stage suggestion; an explicit null clears it, so a dropped draft leaves the calendar (omitting
+            # the field leaves it unchanged). Not gated on publish_directly — it never reaches the publisher.
             post.proposed_publish_at = payload.proposed_publish_at
             update_fields.append("proposed_publish_at")
         if payload.media_asset_ids is not None:

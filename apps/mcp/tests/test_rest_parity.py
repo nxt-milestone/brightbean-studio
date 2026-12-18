@@ -476,6 +476,17 @@ class TestProposedPublishAtMcp:
         fetched = self._call(client_with_token, "get_post", {"post_id": created["id"]})
         assert fetched["proposed_publish_at"] is None
 
+    def test_update_post_null_clears_proposed(self, client_with_token, social_account):
+        created = self._call(
+            client_with_token,
+            "create_draft",
+            {"social_account_id": str(social_account.id), "caption": "hi", "proposed_publish_at": self._WHEN},
+        )
+        kept = self._call(client_with_token, "update_post", {"post_id": created["id"], "caption": "neu"})
+        assert kept["proposed_publish_at"] == self._WHEN
+        cleared = self._call(client_with_token, "update_post", {"post_id": created["id"], "proposed_publish_at": None})
+        assert cleared["proposed_publish_at"] is None
+
     def test_create_draft_naive_proposed_stored_as_utc(self, client_with_token, social_account):
         created = self._call(
             client_with_token,
