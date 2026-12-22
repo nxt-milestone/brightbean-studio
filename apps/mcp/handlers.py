@@ -14,7 +14,11 @@ type, and agents can always ``JSON.parse`` it.
 
 from __future__ import annotations
 
+import base64
 import json
+import logging
+import os
+import tempfile
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -50,6 +54,8 @@ from apps.mcp.protocol import INVALID_PARAMS, JsonRpcError
 from apps.mcp.tools import Tool, register_tool
 from apps.social_accounts.models import SocialAccount
 from providers.exceptions import ProviderError
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -517,6 +523,111 @@ register_tool(
             "additionalProperties": False,
         },
         handler=_get_post,
+        read_only=True,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_post_images
+# ---------------------------------------------------------------------------
+
+_STILL_SIZE = 900  # longest side in px: text on a slide stays readable, a page stays around 100 KB
+_VIDEO_STILLS = 6
+_MAX_STILLS = 20
+
+
+def _stills_for_asset(asset) -> list[tuple[str, bytes]]:
+    """``(label, jpeg)`` for everything a viewer sees of one asset, small enough for a tool result."""
+    from apps.media_library.models import MediaAsset
+    from apps.media_library.services import (
+        extract_video_frames,
+        extract_video_metadata,
+        generate_image_thumbnail,
+        render_pdf_pages,
+    )
+    from apps.media_library.storage import download_to_path
+
+    with tempfile.TemporaryDirectory(prefix="brightbean_stills_") as tmp_dir:
+        path = os.path.join(tmp_dir, "source")
+        download_to_path(asset.file, path)
+
+        if asset.media_type == MediaAsset.MediaType.DOCUMENT:
+            pages = render_pdf_pages(path, size=_STILL_SIZE, max_pages=_MAX_STILLS)
+            return [(f"page {n}", jpeg) for n, jpeg in enumerate(pages, 1)]
+
+        if asset.media_type == MediaAsset.MediaType.VIDEO:
+            duration = asset.duration or extract_video_metadata(path).get("duration_seconds") or 0
+            # First and last frame matter most, so spread from the start to just before the end.
+            last = max(duration - 0.5, 0)
+            times = [last * n / (_VIDEO_STILLS - 1) for n in range(_VIDEO_STILLS)] if last else [0]
+            frames = extract_video_frames(path, times, width=_STILL_SIZE * 9 // 16)
+            return [(f"{t:.1f}s of {duration:.1f}s", jpeg) for t, jpeg in zip(times, frames, strict=True) if jpeg]
+
+        with open(path, "rb") as f:
+            still = generate_image_thumbnail(f, size=(_STILL_SIZE, _STILL_SIZE))
+        return [("image", still.read())] if still else []
+
+
+def _get_post_images(args: dict, context: dict[str, Any]) -> dict:
+    if "post_id" not in args:
+        raise JsonRpcError(INVALID_PARAMS, "post_id is required")
+    post = _get_post_for_key(context["api_key"], args["post_id"])
+
+    stills: list[tuple[str, bytes]] = []
+    problems = []
+    for number, attachment in enumerate(post.media_attachments.select_related("media_asset"), 1):
+        asset = attachment.media_asset
+        try:
+            found = _stills_for_asset(asset)
+        except Exception:  # noqa: BLE001 - one unreadable file must not hide the others
+            logger.exception("Could not render stills for media asset %s", asset.pk)
+            found = []
+        if not found:
+            problems.append(f"attachment {number} ({asset.filename}) could not be rendered")
+        stills += [(f"attachment {number}, {label}", jpeg) for label, jpeg in found]
+
+    total = len(stills)
+    numbered = list(enumerate(stills, 1))
+    if "number" in args:
+        if args["number"] > total:
+            raise JsonRpcError(INVALID_PARAMS, f"number must be between 1 and {total}")
+        numbered = [numbered[args["number"] - 1]]
+    else:
+        if total > _MAX_STILLS:
+            problems.append(f"only the first {_MAX_STILLS} of {total} images are included; use number for the others")
+        numbered = numbered[:_MAX_STILLS]
+
+    summary = "; ".join([f"{total} images in this post", *problems])
+    content: list[dict[str, str]] = [{"type": "text", "text": summary}]
+    for n, (label, jpeg) in numbered:
+        content.append({"type": "text", "text": f"Image {n} of {total}: {label}"})
+        content.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode()})
+    return {"content": content, "isError": False}
+
+
+register_tool(
+    Tool(
+        name="get_post_images",
+        description=(
+            "See what a post looks like: its attached images, every page of an attached PDF, or six "
+            "stills spread over an attached video, in posting order and scaled down. Videos come "
+            "without sound. If the client cuts the result off, fetch single images with number."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "post_id": {"type": "string", "format": "uuid"},
+                "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Return only this image, counted as in the full result.",
+                },
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+        handler=_get_post_images,
         read_only=True,
     )
 )
