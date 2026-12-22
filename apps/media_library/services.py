@@ -459,7 +459,7 @@ def extract_image_metadata(file_path_or_file):
         return {}
 
 
-def generate_image_thumbnail(file_path_or_file):
+def generate_image_thumbnail(file_path_or_file, size=None):
     """Generate a thumbnail from an image file using Pillow.
 
     Order matters here, and it used to be wrong. Flattening alpha or converting
@@ -475,7 +475,7 @@ def generate_image_thumbnail(file_path_or_file):
     try:
         from PIL import Image
 
-        thumb_size = getattr(settings, "MEDIA_LIBRARY_THUMBNAIL_SIZE", (400, 400))
+        thumb_size = size or getattr(settings, "MEDIA_LIBRARY_THUMBNAIL_SIZE", (400, 400))
 
         with open_image(file_path_or_file, draft_size=thumb_size) as src:
             # Palette images resample badly — Pillow forces NEAREST on mode "P"
@@ -623,6 +623,34 @@ def generate_pdf_thumbnail(file_path):
         except Exception:
             logger.exception("Failed to generate PDF thumbnail")
     return None
+
+
+def render_pdf_pages(file_path, *, size, max_pages):
+    """Render the first ``max_pages`` pages of a PDF to JPEG bytes with poppler's pdftoppm."""
+    with tempfile.TemporaryDirectory(prefix="brightbean_pdfpages_") as tmp_dir:
+        result = subprocess.run(
+            [
+                "pdftoppm",
+                "-l",
+                str(max_pages),
+                "-jpeg",
+                "-scale-to",
+                str(size),
+                str(file_path),
+                os.path.join(tmp_dir, "page"),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            logger.warning("pdftoppm failed: %s", result.stderr.decode(errors="replace")[:500])
+            return []
+        # pdftoppm zero-pads the page numbers, so name order is page order.
+        pages = []
+        for name in sorted(os.listdir(tmp_dir)):
+            with open(os.path.join(tmp_dir, name), "rb") as f:
+                pages.append(f.read())
+        return pages
 
 
 def extract_video_frames(source, timestamps, *, width=160, timeout=None):
