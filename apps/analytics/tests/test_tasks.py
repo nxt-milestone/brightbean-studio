@@ -252,6 +252,62 @@ def test_sync_account_metrics_refetches_today_when_forced(workspace):
 
 
 @pytest.mark.django_db
+def test_linkedin_page_impressions_are_refetched_after_the_day_has_ended(workspace):
+    """The cron's first tick of a day stores the follower total (and at most a sliver
+    of impressions). That row must not keep the day's real figure out for good."""
+    from datetime import UTC, datetime
+
+    from apps.analytics.models import AccountInsightsSnapshot
+    from apps.analytics.tasks import _sync_one_account
+    from providers.types import AccountMetrics
+
+    account = SocialAccount.objects.create(
+        workspace=workspace,
+        platform="linkedin_company",
+        account_platform_id="98765",
+        account_name="Page",
+        oauth_access_token="token",
+        connection_status=SocialAccount.ConnectionStatus.CONNECTED,
+    )
+    first_day = datetime(2026, 12, 12, 0, 30, tzinfo=UTC)
+    # What LinkedIn reports per day at each morning's sync; 14 December grows once more (late data).
+    reported = [
+        {12: 2},
+        {12: 40},
+        {12: 40, 13: 0, 14: 0},
+        {13: 0, 14: 25},
+        {14: 27},
+    ]
+    provider = MagicMock(credentials={}, account_metrics_supports_date_range=True, post_metrics_batch_size=1)
+
+    with (
+        patch("apps.analytics.tasks._resolve_provider", return_value=provider),
+        patch("apps.analytics.tasks._due_posts_for", return_value=[]),
+    ):
+        for offset, by_day in enumerate(reported):
+            provider.get_account_metrics.side_effect = lambda _token, window, offset=offset, by_day=by_day: (
+                AccountMetrics(followers=1000 + offset, impressions=by_day.get(window[0].day, 0))
+            )
+            now = first_day + timedelta(days=offset)
+            _sync_one_account(account, now.date(), now, cache={})
+            calls = provider.get_account_metrics.call_count
+            _sync_one_account(account, now.date(), now + timedelta(hours=1), cache={})
+            assert provider.get_account_metrics.call_count == calls, "one pass a day, not one an hour"
+
+    rows = AccountInsightsSnapshot.objects.filter(social_account=account)
+    impressions = {r.date.day: r.value for r in rows.filter(metric_key="impressions")}
+    assert impressions == {12: 40, 14: 27}
+    # The live follower total stays on the day it was read.
+    assert {r.date.day: r.value for r in rows.filter(metric_key="followers")} == {
+        12: 1000,
+        13: 1001,
+        14: 1002,
+        15: 1003,
+        16: 1004,
+    }
+
+
+@pytest.mark.django_db
 def test_backfill_forces_todays_refetch(workspace):
     """``backfill_account_analytics`` is the one-shot path, so it forces."""
     from unittest.mock import patch

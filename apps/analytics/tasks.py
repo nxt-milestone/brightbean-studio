@@ -589,6 +589,11 @@ _POST_NON_CADENCE_METRICS_BY_PLATFORM: dict[str, frozenset[str]] = {
 
 _FOLLOWER_TOTAL_REFRESH_PLATFORMS: frozenset[str] = frozenset({"facebook", "instagram", "instagram_login"})
 
+# The day's first pass stores the follower total and at most a sliver of that day's
+# impressions, so on these platforms a stored row does not mean the day is complete:
+# each daily pass reads the earlier recent days again.
+_REFETCH_RECENT_DAYS_PLATFORMS: frozenset[str] = frozenset({"linkedin_company"})
+
 
 def _needs_empty_follower_count_refresh(account) -> bool:
     return account.follower_count <= 0 and account.platform in _FOLLOWER_TOTAL_REFRESH_PLATFORMS
@@ -609,6 +614,7 @@ def _sync_account_metrics(
     skipping days that already have an :class:`AccountInsightsSnapshot`. For
     providers without lag (Instagram, Facebook) this is a no-op past
     ``on_date`` because the existing rows short-circuit the iteration.
+    ``_REFETCH_RECENT_DAYS_PLATFORMS`` read the earlier days again regardless.
 
     ``force_today`` re-fetches ``on_date`` even when its rows already exist.
     One-shot backfills pass it because they run at the moments the token's
@@ -670,7 +676,8 @@ def _sync_account_metrics(
         target = on_date - timedelta(days=offset)
         has_rows_for_day = AccountInsightsSnapshot.objects.filter(social_account=account, date=target).exists()
         needs_current_day_refetch = target == on_date and (force_today or _needs_empty_follower_count_refresh(account))
-        if has_rows_for_day and not needs_current_day_refetch:
+        needs_past_day_refetch = target != on_date and account.platform in _REFETCH_RECENT_DAYS_PLATFORMS
+        if has_rows_for_day and not (needs_current_day_refetch or needs_past_day_refetch):
             continue
         start = datetime.combine(target, time.min, tzinfo=tz)
         end = datetime.combine(target, time.max, tzinfo=tz)
