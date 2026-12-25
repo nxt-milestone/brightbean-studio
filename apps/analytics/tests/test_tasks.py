@@ -224,9 +224,9 @@ def test_sync_account_metrics_refetches_today_when_forced(workspace):
 
     account = SocialAccount.objects.create(
         workspace=workspace,
-        platform="instagram_login",
-        account_platform_id="ig-direct-1",
-        account_name="Direct IG",
+        platform="facebook",  # a platform whose stored days are not read again
+        account_platform_id="page-forced",
+        account_name="FB Page",
         follower_count=500,  # non-zero, so the follower-refresh override can't be what re-fetches
         oauth_access_token="token",
         connection_status=SocialAccount.ConnectionStatus.CONNECTED,
@@ -305,6 +305,52 @@ def test_linkedin_page_impressions_are_refetched_after_the_day_has_ended(workspa
         15: 1003,
         16: 1004,
     }
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("platform", ["instagram", "instagram_login"])
+def test_instagram_reach_is_refetched_after_the_day_has_ended(workspace, platform):
+    """Meta sends an empty data set for a day it has no figures for yet, while the follower
+    total is always there. Reach has to be read later, and a gap in a later answer must not
+    replace a stored figure with 0."""
+    from datetime import UTC, datetime
+
+    from apps.analytics.models import AccountInsightsSnapshot
+    from apps.analytics.tasks import _sync_account_metrics
+    from providers.instagram import InstagramProvider
+    from providers.instagram_login import InstagramLoginProvider
+
+    account = SocialAccount.objects.create(
+        workspace=workspace,
+        platform=platform,
+        account_platform_id="ig-1",
+        account_name="IG",
+        oauth_access_token="token",
+        connection_status=SocialAccount.ConnectionStatus.CONNECTED,
+    )
+    provider = {"instagram": InstagramProvider, "instagram_login": InstagramLoginProvider}[platform](
+        {"client_id": "id", "client_secret": "secret", "ig_user_id": "ig-1"}
+    )
+    # Per daily pass: the days Meta has figures for.
+    passes = [{}, {12: {"reach": 18, "views": 26}}, {12: {"reach": 19}, 13: {"reach": 7, "views": 9}}]
+
+    for offset, answers in enumerate(passes):
+
+        def request(_method, _url, *, params, answers=answers, **_kwargs):
+            if "metric" not in params:
+                return MagicMock(json=lambda: {"followers_count": 34})
+            value = answers.get(datetime.fromtimestamp(params["since"], UTC).day, {}).get(params["metric"])
+            data = [] if value is None else [{"name": params["metric"], "values": [{"value": value}]}]
+            return MagicMock(json=lambda: {"data": data})
+
+        provider._request = MagicMock(side_effect=request)
+        day = (datetime(2026, 12, 12, tzinfo=UTC) + timedelta(days=offset)).date()
+        _sync_account_metrics(account, day, provider=provider, access_token="token")
+
+    rows = AccountInsightsSnapshot.objects.filter(social_account=account)
+    stored = {key: {r.date.day: r.value for r in rows.filter(metric_key=key)} for key in ("reach", "views")}
+    assert stored == {"reach": {12: 19, 13: 7}, "views": {12: 26, 13: 9}}
+    assert {r.date.day for r in rows.filter(metric_key="followers")} == {12, 13, 14}
 
 
 @pytest.mark.django_db

@@ -590,9 +590,9 @@ _POST_NON_CADENCE_METRICS_BY_PLATFORM: dict[str, frozenset[str]] = {
 _FOLLOWER_TOTAL_REFRESH_PLATFORMS: frozenset[str] = frozenset({"facebook", "instagram", "instagram_login"})
 
 # The day's first pass stores the follower total and at most a sliver of that day's
-# impressions, so on these platforms a stored row does not mean the day is complete:
-# each daily pass reads the earlier recent days again.
-_REFETCH_RECENT_DAYS_PLATFORMS: frozenset[str] = frozenset({"linkedin_company"})
+# impressions or reach (Meta's can lag 48 hours), so on these platforms a stored row
+# does not mean the day is complete: each daily pass reads the earlier recent days again.
+_REFETCH_RECENT_DAYS_PLATFORMS: frozenset[str] = frozenset({"linkedin_company", "instagram", "instagram_login"})
 
 
 def _needs_empty_follower_count_refresh(account) -> bool:
@@ -612,7 +612,7 @@ def _sync_account_metrics(
 
     Walks ``on_date`` and the prior ``_ACCOUNT_METRICS_RECENT_DAYS - 1`` days,
     skipping days that already have an :class:`AccountInsightsSnapshot`. For
-    providers without lag (Instagram, Facebook) this is a no-op past
+    providers without lag (Facebook) this is a no-op past
     ``on_date`` because the existing rows short-circuit the iteration.
     ``_REFETCH_RECENT_DAYS_PLATFORMS`` read the earlier days again regardless.
 

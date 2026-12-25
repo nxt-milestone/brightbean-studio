@@ -540,7 +540,8 @@ class InstagramLoginProvider(SocialProvider):
             reach=values.get("reach", 0),
             followers=followers,
             extra={
-                "views": values.get("views", 0),
+                # Meta leaves a metric out when it has no figure: None is skipped, 0 would be stored.
+                "views": values.get("views"),
                 "accounts_engaged": values.get("accounts_engaged", 0),
                 "total_interactions": values.get("total_interactions", 0),
                 "raw_insights": values,
