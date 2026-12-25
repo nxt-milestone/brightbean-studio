@@ -111,9 +111,8 @@ class LinkedInCompanyProvider(LinkedInProvider):
         """The page's current follower count (``networkSizes``), or ``None`` if LinkedIn refuses.
 
         A live total, not a daily figure: the sync stores it on the day it runs. Daily
-        follower gains exist too, but LinkedIn only reports them up to two days back and
-        the sync never revisits a day it has stored. ``None`` keeps a failed fetch from
-        costing the day's impressions.
+        follower gains exist too, but LinkedIn only reports them up to two days back.
+        ``None`` keeps a failed fetch from costing the day's impressions.
         """
         try:
             resp = self._request(
