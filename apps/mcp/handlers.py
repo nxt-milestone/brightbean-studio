@@ -2260,7 +2260,7 @@ def _analyze_link(args: dict, context: dict[str, Any]) -> dict:
     link = str(args.get("url", "")).strip()
     if not _is_https_url(link):
         raise JsonRpcError(INVALID_PARAMS, "url must be a full https:// link")
-    if not settings.LINK_ANALYSIS_URL or not settings.LINK_ANALYSIS_TOKEN:
+    if not settings.LINK_ANALYSIS_URL or not settings.NOTIFICATION_WEBHOOK_TOKEN:
         return _tool_error("Link analysis is not set up on this BrightBean server. Tell an admin.")
     if not _LINK_ANALYSIS_SLOTS.acquire(blocking=False):
         return _tool_error("Busy: other links are being analysed. Call analyze_link again in a minute.")
@@ -2272,7 +2272,7 @@ def _analyze_link(args: dict, context: dict[str, Any]) -> dict:
         response = httpx.post(
             settings.LINK_ANALYSIS_URL,
             json={"url": link},
-            headers={"Authorization": f"Bearer {settings.LINK_ANALYSIS_TOKEN}"},
+            headers={"X-Webhook-Token": settings.NOTIFICATION_WEBHOOK_TOKEN},
             timeout=_LINK_ANALYSIS_TIMEOUT,
         )
     except httpx.TimeoutException:

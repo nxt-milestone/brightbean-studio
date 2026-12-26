@@ -29,7 +29,7 @@ LINK = "https://www.tiktok.com/@someone/video/1"
 @pytest.fixture(autouse=True)
 def _configured(settings):
     settings.LINK_ANALYSIS_URL = HOOK
-    settings.LINK_ANALYSIS_TOKEN = "secret-token"
+    settings.NOTIFICATION_WEBHOOK_TOKEN = "secret-token"
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ class TestAnalyzeLink:
         assert json.loads(_text(body)) == {"plattform": "tiktok", "bereits_analysiert": False}
         assert post.call_args.args == (HOOK,)
         assert post.call_args.kwargs["json"] == {"url": LINK}
-        assert post.call_args.kwargs["headers"] == {"Authorization": "Bearer secret-token"}
+        assert post.call_args.kwargs["headers"] == {"X-Webhook-Token": "secret-token"}
         assert "follow_redirects" not in post.call_args.kwargs
 
     @pytest.mark.parametrize("status", [400, 422, 502])
@@ -81,7 +81,7 @@ class TestAnalyzeLink:
             assert "again with the same link" in _text(_call(client_with_token))
 
     def test_unreachable_service_does_not_leak_the_token(self, client_with_token, post, caplog):  # noqa: F811
-        post.side_effect = httpx.LocalProtocolError("Illegal header value b'Bearer secret-token'")
+        post.side_effect = httpx.LocalProtocolError("Illegal header value b'secret-token'")
         body = _call(client_with_token)
         assert "could not be reached" in _text(body)
         assert "secret-token" not in json.dumps(body) + caplog.text
@@ -95,7 +95,7 @@ class TestAnalyzeLink:
         assert "Busy" in _text(_call(client_with_token))
         assert post.call_count == 1
 
-    @pytest.mark.parametrize("name", ["LINK_ANALYSIS_URL", "LINK_ANALYSIS_TOKEN"])
+    @pytest.mark.parametrize("name", ["LINK_ANALYSIS_URL", "NOTIFICATION_WEBHOOK_TOKEN"])
     def test_missing_setting_is_named_as_not_set_up(self, client_with_token, post, settings, name):  # noqa: F811
         setattr(settings, name, "")
         assert "not set up" in _text(_call(client_with_token))

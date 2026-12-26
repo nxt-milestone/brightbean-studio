@@ -410,10 +410,9 @@ RESEND_WEBHOOK_SECRET = env("RESEND_WEBHOOK_SECRET", default="")
 NOTIFICATION_WEBHOOK_URL = env("NOTIFICATION_WEBHOOK_URL", default="")
 NOTIFICATION_WEBHOOK_TOKEN = env("NOTIFICATION_WEBHOOK_TOKEN", default="")
 
-# MCP tool analyze_link: our n8n workflow that analyses a public post. Both empty: the tool says it is not set up.
-# Stripped because a stray newline would end up in the Authorization header.
-LINK_ANALYSIS_URL = env("LINK_ANALYSIS_URL", default="").strip()
-LINK_ANALYSIS_TOKEN = env("LINK_ANALYSIS_TOKEN", default="").strip()
+# MCP tool analyze_link: our n8n workflow that analyses a public post, called with NOTIFICATION_WEBHOOK_TOKEN (the
+# same n8n). Either empty: the tool says it is not set up.
+LINK_ANALYSIS_URL = env("LINK_ANALYSIS_URL", default="")
 
 # Starting text of a new idea's description in the web form (empty: blank form).
 # Write line breaks as "\n" in the env file.
