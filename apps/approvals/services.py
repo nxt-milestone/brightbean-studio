@@ -281,6 +281,67 @@ def request_changes(target, user, workspace, comment):
     return post
 
 
+def request_changes_on_scheduled(post, user, workspace, comment, *, platform_post_ids):
+    """Take scheduled channels of *post* off the schedule and send them back to the author.
+
+    Separate from ``request_changes`` so the approval queue and the client portal
+    keep acting on pending channels only. The rows are locked and re-read, as the
+    publisher does when it claims them: whoever commits first wins, and a post it
+    already claimed is refused with ``ValueError``. The planned time stays as the
+    post's proposal when it is still ahead and no other channel keeps a time.
+    """
+    from django.utils import timezone
+
+    from apps.calendar.models import QueueEntry
+    from apps.composer.services import sync_post_scheduled_at
+
+    if not comment.strip():
+        raise ValueError("A comment is required when requesting changes.")
+
+    wanted = {str(pk) for pk in platform_post_ids}
+    with transaction.atomic():
+        children = list(post.platform_posts.select_for_update())
+        selected = [pp for pp in children if str(pp.id) in wanted]
+        if any(pp.status in PlatformPost.PROTECTED_STATUSES for pp in selected):
+            raise ValueError("Publishing has already started, so this post can't be taken off the schedule.")
+        moved = [pp for pp in selected if pp.status == PlatformPost.Status.SCHEDULED]
+        if not moved:
+            return moved
+
+        # Read after the lock: a reschedule may have committed while we waited.
+        post.refresh_from_db(fields=["scheduled_at", "proposed_publish_at"])
+        planned = min((t for pp in moved if (t := pp.scheduled_at or post.scheduled_at)), default=None)
+        for pp in moved:
+            pp.transition_to("changes_requested")
+            pp.scheduled_at = None
+            pp.save(update_fields=[*PlatformPost.TRANSITION_FIELDS, "scheduled_at", "updated_at"])
+        QueueEntry.objects.filter(
+            post=post, queue__social_account_id__in=[pp.social_account_id for pp in moved]
+        ).delete()
+
+        # A channel still scheduled without a time of its own publishes at the
+        # post's time, so that time must not be cleared under it.
+        if not any(pp.status == PlatformPost.Status.SCHEDULED and pp.scheduled_at is None for pp in children):
+            sync_post_scheduled_at(post)
+        if post.scheduled_at is None and planned and planned > timezone.now():
+            post.proposed_publish_at = planned
+            post.save(update_fields=["proposed_publish_at", "updated_at"])
+
+        for target in [None] if len(moved) == len(children) else moved:
+            _record_action(post, target, user, ApprovalAction.ActionType.CHANGES_REQUESTED, comment)
+
+    _notify_decision(
+        post,
+        user,
+        workspace,
+        EventType.POST_CHANGES_REQUESTED,
+        title="Changes requested on your scheduled post",
+        body=f'{user.display_name} took your post off the schedule and requested changes: "{comment[:100]}"',
+    )
+
+    return moved
+
+
 def reject_post(target, user, workspace, comment):
     """Reject a post or single platform post. Comment is required."""
     if not comment.strip():

@@ -437,7 +437,8 @@ class PlatformPost(models.Model):
         "pending_client": {"approved", "changes_requested", "rejected"},
         "changes_requested": {"pending_review", "draft"},
         "rejected": {"draft", "pending_review"},
-        "scheduled": {"publishing", "draft"},
+        # nxt: changes_requested = a reviewer pulls a post back off the schedule
+        "scheduled": {"publishing", "draft", "changes_requested"},
         "publishing": {"published", "failed", "scheduled"},  # scheduled = retry
         "failed": {"publishing", "draft", "scheduled"},
         # Client-requested hold: parked out of the publish path. The team resolves

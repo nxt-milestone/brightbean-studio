@@ -10,7 +10,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from apps.common.htmx import toast_response
 from apps.composer.models import Post, PostVersion
-from apps.members.decorators import require_permission, require_workspace_role
+from apps.members.decorators import require_permission, require_post_edit, require_workspace_role
 from apps.workspaces.models import Workspace
 
 from . import comments as comment_service
@@ -89,6 +89,35 @@ def request_changes_view(request, workspace_id, post_id):
 
     return _toast_response(
         tone="info", title="Sent back for changes", body="The author was notified", refresh="approvalAction"
+    )
+
+
+@login_required
+@require_permission("approve_posts")
+@require_POST
+def request_changes_scheduled(request, workspace_id, post_id):
+    """Take the post's scheduled channels off the schedule and request changes (composer)."""
+    workspace = _get_workspace(request, workspace_id)
+    post = get_object_or_404(Post, id=post_id, workspace=workspace)
+    # Clients hold approve_posts too, but only the team may pull a post off the schedule.
+    require_post_edit(request, post)
+
+    try:
+        moved = services.request_changes_on_scheduled(
+            post,
+            request.user,
+            workspace,
+            request.POST.get("comment", ""),
+            platform_post_ids=request.POST.getlist("platform_post_ids"),
+        )
+    except ValueError as e:
+        return _toast_response(tone="error", title="Couldn't send back", body=str(e))
+
+    if not moved:
+        return _toast_response(tone="warn", title="Nothing to update", body="This post is no longer scheduled.")
+
+    return _toast_response(
+        tone="info", title="Sent back for changes", body="The post is off the schedule", refresh="approvalAction"
     )
 
 

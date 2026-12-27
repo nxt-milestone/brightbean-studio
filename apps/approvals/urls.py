@@ -7,6 +7,11 @@ app_name = "approvals"
 urlpatterns = [
     path("approvals/<uuid:post_id>/approve/", views.approve, name="approve"),
     path("approvals/<uuid:post_id>/request-changes/", views.request_changes_view, name="request_changes"),
+    path(
+        "approvals/<uuid:post_id>/request-changes-scheduled/",
+        views.request_changes_scheduled,
+        name="request_changes_scheduled",
+    ),
     path("approvals/<uuid:post_id>/reject/", views.reject, name="reject"),
     path("approvals/<uuid:post_id>/resume/", views.resume, name="resume"),
     path("approvals/bulk/", views.bulk_action, name="bulk_action"),

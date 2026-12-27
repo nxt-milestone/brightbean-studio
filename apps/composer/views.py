@@ -1000,6 +1000,22 @@ def compose(request, workspace_id, post_id=None):
     # Fresh drafts get "Submit for Approval"; posts already in the workflow
     # (changes-requested / rejected / approved-but-edited) get "Resubmit" instead.
     show_submit_button = workflow_mode != "none" and not show_resubmit_button and not post_is_readonly
+    # nxt: submitting only moves draft channels. Without one, the button appears only
+    # once a channel outside this list is ticked: the submit creates that as a draft.
+    has_draft_channel = not platform_post_list or any(pp.status == "draft" for pp in platform_post_list)
+    submit_needs_channel_outside = (
+        "" if has_draft_channel else ",".join(str(pp.social_account_id) for pp in platform_post_list)
+    )
+    # nxt: what the footer's save and schedule buttons act on, and what "Request
+    # changes" takes off the schedule: the channels this composer shows.
+    shown_channels = _gated_children(platform_post_list, account_filter)
+    save_button_label = (
+        "Save Draft" if not shown_channels or any(pp.status == "draft" for pp in shown_channels) else "Save changes"
+    )
+    scheduled_channels = [] if post_is_readonly else [pp for pp in shown_channels if pp.status == "scheduled"]
+    keeps_planned_date = not any(
+        pp.scheduled_at or pp.status == "scheduled" for pp in platform_post_list if pp not in scheduled_channels
+    )
     # Once the post is committed to publishing, the Schedule Post panel re-times
     # a live schedule; while still a draft it captures a *proposed* time on save.
     # Mirror _capture_proposed_publish_at's guard exactly (scheduled_at OR a
@@ -1124,6 +1140,12 @@ def compose(request, workspace_id, post_id=None):
         "template_data_json": json.dumps(template_data) if template_data else "null",
         "workflow_mode": workflow_mode,
         "show_submit_button": show_submit_button,
+        "save_button_label": save_button_label,
+        "submit_needs_channel_outside": submit_needs_channel_outside,
+        "scheduled_channels": scheduled_channels,
+        # The schedule action also schedules drafts and sent-back channels.
+        "only_reschedules": bool(scheduled_channels) and len(scheduled_channels) == len(shown_channels),
+        "keeps_planned_date": keeps_planned_date,
         "show_resubmit_button": show_resubmit_button,
         "approval_history": approval_history,
         "latest_feedback": latest_feedback,
@@ -1673,6 +1695,9 @@ def transition_platform_post(request, workspace_id, post_id, platform_post_id):
 
     if pp.status == target:
         return JsonResponse({"ok": True, "status": pp.status, "noop": True})
+    if pp.status == "scheduled" and target == "changes_requested":
+        # nxt: needs a comment and cleanup, see approvals.request_changes_on_scheduled.
+        return JsonResponse({"error": "Use Request changes in the composer to send back a scheduled post."}, status=400)
 
     if target in ("scheduled", "publishing"):
         # A draft has not been through review. Where the workspace requires
