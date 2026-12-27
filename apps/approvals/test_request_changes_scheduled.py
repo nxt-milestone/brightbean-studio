@@ -158,6 +158,24 @@ class RequestChangesOnScheduledTests(ScheduledBase):
             services.approve_after_deadline(post, self.reviewer, self.ws, deadline=timezone.now() - timedelta(hours=1))
 
 
+class ChannelEndpointTests(ScheduledBase):
+    def test_cannot_send_back_a_scheduled_channel_without_the_dialog(self):
+        """The per-channel endpoint takes no comment and would leave the time and queue slot behind."""
+        post = self._scheduled()
+        child = self._child(post)
+        self.client.force_login(self.reviewer)
+        resp = self.client.post(
+            reverse(
+                "composer:transition_platform_post",
+                kwargs={"workspace_id": self.ws.id, "post_id": post.id, "platform_post_id": child.id},
+            ),
+            {"target_status": "changes_requested"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        child.refresh_from_db()
+        self.assertEqual((child.status, child.scheduled_at), ("scheduled", self.when))
+
+
 class RetryAfterSendBackTests(ScheduledBase):
     def test_retry_skips_a_post_sent_back_after_the_query(self):
         past = timezone.now() - timedelta(minutes=5)
@@ -198,7 +216,6 @@ class ComposerFooterTests(ScheduledBase):
         html = self._compose(self._scheduled())
         self.assertIn("Save changes", html)
         self.assertNotIn("Save Draft</span>", html)
-        self.assertNotIn('value="submit_for_approval"', html)
         self.assertIn('data-action-label="Reschedule"', html)
         self.assertIn("$dispatch('open-request-changes-modal')", html)
         self.assertIn("The planned date stays as a proposal.", html)
@@ -221,10 +238,35 @@ class ComposerFooterTests(ScheduledBase):
         self.assertIn('data-action-label="Schedule Post"', html)
         self.assertNotIn("open-request-changes-modal", html)
 
-    def test_submit_is_hidden_where_it_does_nothing(self):
-        for status in ("pending_review", "pending_client", "on_hold", "failed"):
+    def test_submit_only_appears_for_a_new_channel_where_nothing_is_a_draft(self):
+        """Hidden while it would do nothing, back as soon as a channel without a row is ticked."""
+        for status in ("scheduled", "pending_review", "pending_client", "on_hold", "failed"):
             with self.subTest(status=status):
-                self.assertNotIn('value="submit_for_approval"', self._compose(self._post(status)))
+                html = self._compose(self._post(status))
+                self.assertIn('value="submit_for_approval"', html)
+                self.assertIn(f"selectedAccounts.some(id => !'{self.account.id}'.includes(id))", html)
+
+    def test_new_channel_on_a_scheduled_post_can_be_submitted(self):
+        post = self._scheduled()
+        self.client.force_login(self.reviewer)
+        self.client.post(
+            reverse("composer:save_post_edit", kwargs={"workspace_id": self.ws.id, "post_id": post.id}),
+            {
+                "action": "submit_for_approval",
+                "caption": post.caption,
+                "selected_accounts": f"{self.account.id},{self.second.id}",
+            },
+        )
+        self.assertEqual(self._child(post).status, "scheduled")
+        self.assertEqual(self._child(post, self.second).status, "pending_review")
+
+    def test_reschedule_only_when_every_shown_channel_is_scheduled(self):
+        """The action also schedules draft and sent-back channels, so it must say so."""
+        for status in ("draft", "changes_requested"):
+            with self.subTest(status=status):
+                html = self._compose(self._scheduled(second_status=status))
+                self.assertIn('data-action-label="Schedule Post"', html)
+                self.assertNotIn("Reschedule", html)
 
 
 class PublisherRaceTests(TransactionTestCase):

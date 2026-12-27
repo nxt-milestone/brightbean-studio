@@ -1763,7 +1763,8 @@
             </div>
 
             <!-- ── Action Bar ─────────────────────────────────────── -->
-            <div class="action-bar">
+            {# nxt: Request changes can bring the bar to five actions; wrap instead of cutting the last one off #}
+            <div class="action-bar"{% if scheduled_channels and can_approve %} style="flex-wrap: wrap; justify-content: flex-end;"{% endif %}>
                 {% if is_edit %}
                 <!-- Delete Post -->
                 <button type="button" @click="$dispatch('open-delete-modal')"
@@ -1774,7 +1775,7 @@
                 {% endif %}
 
                 <!-- Autosave indicator -->
-                <div id="autosave-status" class="text-xs text-stone-400 mr-auto hidden sm:flex items-center gap-1.5">
+                <div id="autosave-status" class="text-xs text-stone-400 mr-auto hidden sm:flex items-center gap-1.5"{% if scheduled_channels and can_approve %} style="flex: 1 1 0; min-width: 3rem;"{% endif %}>
                     <span class="w-1.5 h-1.5 rounded-full bg-stone-300" :class="{ 'bg-emerald-400': lastSaved }"></span>
                     <span x-text="lastSaved ? 'Saved ' + lastSaved : 'Not saved yet'"></span>
                 </div>
@@ -1799,6 +1800,7 @@
 
                 {% if show_submit_button %}
                 <button type="submit" name="action" value="submit_for_approval"
+                        {% if submit_needs_channel_outside %}x-cloak x-show="selectedAccounts.some(id => !'{{ submit_needs_channel_outside }}'.includes(id))"{% endif %}
                         :disabled="selectedAccounts.length === 0"
                         :class="selectedAccounts.length === 0 && 'opacity-50 cursor-not-allowed'"
                         class="inline-flex items-center gap-1.5 px-2 sm:px-4 py-2 text-sm font-semibold text-orange-600 hover:text-orange-700 rounded-lg hover:bg-orange-50 transition-all duration-150 cursor-pointer flex-shrink-0">
@@ -1882,7 +1884,7 @@
                                 </button>
 
                                 <!-- Set Date and Time -->
-                                <button type="button" data-mode="schedule" data-label="Schedule" data-action-label="{% if scheduled_channels %}Reschedule{% else %}Schedule Post{% endif %}"
+                                <button type="button" data-mode="schedule" data-label="Schedule" data-action-label="{% if only_reschedules %}Reschedule{% else %}Schedule Post{% endif %}"
                                         data-icon="calendar"
                                         class="publish-mode-option w-full flex items-start gap-3 px-3 py-2.5 rounded-lg hover:bg-stone-50 transition-colors text-left cursor-pointer"
                                         id="publish-schedule-btn">
@@ -1902,7 +1904,7 @@
                                     <button type="button" id="publish-schedule-back" class="w-6 h-6 rounded-md hover:bg-stone-100 flex items-center justify-center transition-colors">
                                         <svg class="w-4 h-4 text-stone-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/></svg>
                                     </button>
-                                    <span class="text-sm font-semibold text-stone-800">{% if scheduled_channels %}Reschedule{% else %}Schedule Post{% endif %}</span>
+                                    <span class="text-sm font-semibold text-stone-800">{% if only_reschedules %}Reschedule{% else %}Schedule Post{% endif %}</span>
                                 </div>
 
                                 <div class="space-y-3">

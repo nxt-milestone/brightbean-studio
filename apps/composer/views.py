@@ -999,11 +999,12 @@ def compose(request, workspace_id, post_id=None):
     )
     # Fresh drafts get "Submit for Approval"; posts already in the workflow
     # (changes-requested / rejected / approved-but-edited) get "Resubmit" instead.
-    # nxt: submitting only moves draft channels, so it is offered only when there is
-    # one (or no channel yet, as on a new post).
+    show_submit_button = workflow_mode != "none" and not show_resubmit_button and not post_is_readonly
+    # nxt: submitting only moves draft channels. Without one, the button appears only
+    # once a channel outside this list is ticked: the submit creates that as a draft.
     has_draft_channel = not platform_post_list or any(pp.status == "draft" for pp in platform_post_list)
-    show_submit_button = (
-        workflow_mode != "none" and has_draft_channel and not show_resubmit_button and not post_is_readonly
+    submit_needs_channel_outside = (
+        "" if has_draft_channel else ",".join(str(pp.social_account_id) for pp in platform_post_list)
     )
     # nxt: what the footer's save and schedule buttons act on, and what "Request
     # changes" takes off the schedule: the channels this composer shows.
@@ -1140,7 +1141,10 @@ def compose(request, workspace_id, post_id=None):
         "workflow_mode": workflow_mode,
         "show_submit_button": show_submit_button,
         "save_button_label": save_button_label,
+        "submit_needs_channel_outside": submit_needs_channel_outside,
         "scheduled_channels": scheduled_channels,
+        # The schedule action also schedules drafts and sent-back channels.
+        "only_reschedules": bool(scheduled_channels) and len(scheduled_channels) == len(shown_channels),
         "keeps_planned_date": keeps_planned_date,
         "show_resubmit_button": show_resubmit_button,
         "approval_history": approval_history,
@@ -1691,6 +1695,9 @@ def transition_platform_post(request, workspace_id, post_id, platform_post_id):
 
     if pp.status == target:
         return JsonResponse({"ok": True, "status": pp.status, "noop": True})
+    if pp.status == "scheduled" and target == "changes_requested":
+        # nxt: needs a comment and cleanup, see approvals.request_changes_on_scheduled.
+        return JsonResponse({"error": "Use Request changes in the composer to send back a scheduled post."}, status=400)
 
     if target in ("scheduled", "publishing"):
         # A draft has not been through review. Where the workspace requires
