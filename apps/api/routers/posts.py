@@ -53,6 +53,7 @@ from apps.composer.services import (
     media_change_blocker,
     resolve_category,
     revert_approved_to_review,
+    reviewable_content_changed,
     set_instagram_options,
     sync_post_scheduled_at,
     sync_workspace_tags,
@@ -529,7 +530,7 @@ def update(request, post_id: uuid.UUID, payload: UpdatePostRequest):
 
         # Same safety net as the composer: changed content or media on an
         # approved post sends it back to review instead of publishing unseen.
-        if payload.media_asset_ids is not None or instagram_changed or base_content_snapshot(post) != orig_content:
+        if payload.media_asset_ids is not None or instagram_changed or reviewable_content_changed(post, orig_content):
             revert_approved_to_review(post)
 
         sync_post_scheduled_at(post)

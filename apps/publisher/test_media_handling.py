@@ -46,6 +46,8 @@ def _dispatch_mocks(platform, *, needs_local_media, attachments=(), supported=(P
     platform_post = MagicMock()
     platform_post.social_account = account
     platform_post.post.media_attachments.select_related.return_value.order_by.return_value = list(attachments)
+    # The engine publishes what the row resolves to (its own media, else the post's).
+    platform_post.effective_media_assets.return_value = [pm.media_asset for pm in attachments]
     platform_post.post.tags = []
     platform_post.effective_caption = "hello"
     platform_post.effective_title = None
@@ -136,6 +138,25 @@ class UrlOnlyProvidersSkipDownloadTest(SimpleTestCase):
         assert content.post_type is PostType.DOCUMENT
         assert content.media_urls == ["https://cdn.example/playbook.pdf"]
         assert content.extra["author"] == "urn:li:organization:acct-1"
+
+    @patch("apps.publisher.engine.download_to_path")
+    @patch("apps.publisher.engine.get_provider")
+    @patch("apps.publisher.engine._resolve_publish_credentials", return_value={})
+    def test_alt_text_comes_from_the_attachment_else_the_asset(self, _creds, get_provider, download):
+        """Also for a platform's own media, which has no attachment row."""
+        first, own = _attachment("a1"), _attachment("a2", filename="b.jpg")
+        first.media_asset.alt_text = "from upload"
+        own.media_asset.alt_text = "own media"
+        engine, platform_post, provider = _dispatch_mocks(
+            "instagram", needs_local_media=False, attachments=[first, own], supported=(PostType.CAROUSEL,)
+        )
+        platform_post.post.media_attachments.values_list.return_value = [("a1", "written on the post")]
+        get_provider.return_value = provider
+
+        engine._dispatch_to_provider(platform_post)
+
+        _token, content = provider.publish_post.call_args.args
+        assert content.media_alt_texts == ["written on the post", "own media"]
 
     @patch("apps.publisher.engine.download_to_path")
     @patch("apps.publisher.engine.get_provider")

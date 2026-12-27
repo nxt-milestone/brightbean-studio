@@ -100,9 +100,54 @@ def resolve_category(workspace, name: str | None):
         raise ValueError(f"Unknown category {name!r}; this workspace has {known}.") from exc
 
 
+# Instagram settings that change what goes out as much as the caption does: a
+# feed post turned Story, an invited co-author, the AI label, the Reel cover.
+_INSTAGRAM_REVIEWED_SETTINGS = ("post_type", "collaborators", "is_ai_generated", "video_cover_timestamp_ms")
+
+
 def base_content_snapshot(post):
-    """Reviewable base content used to detect edits to an approved post."""
-    return (post.title, post.caption, post.first_comment, tuple(post.tags or []))
+    """Reviewable content used to detect edits to an approved post.
+
+    The shared text and each platform's own media (published in place of the
+    post's attachments, which already send the post back for review when they
+    change), plus each Instagram row's reviewed settings keyed by row.
+    Compare snapshots with ``reviewable_content_changed``, not ``!=``.
+    """
+    own_media = (
+        sorted(
+            (str(pp.social_account_id), tuple(pp.media_override_ids))
+            for pp in post.platform_posts.exclude(platform_specific_media=None).only(
+                "social_account_id", "platform_specific_media"
+            )
+            if pp.media_override_ids
+        )
+        if post.pk
+        else []
+    )
+    instagram = {
+        pp_id: tuple((key, (extra or {}).get(key)) for key in _INSTAGRAM_REVIEWED_SETTINGS)
+        for pp_id, extra in post.platform_posts.filter(
+            social_account__platform__in=("instagram", "instagram_login")
+        ).values_list("id", "platform_extra")
+    }
+    text = (post.title, post.caption, post.first_comment, tuple(post.tags or []), tuple(own_media))
+    return text, instagram
+
+
+def reviewable_content_changed(post, orig):
+    """Whether ``post`` no longer matches the ``base_content_snapshot`` ``orig``.
+
+    Instagram settings count only on rows that existed when ``orig`` was taken:
+    adding or removing a channel is not an edit to what was approved, as it
+    isn't for the text either.
+    """
+    if orig is None:
+        return False
+    orig_text, orig_instagram = orig
+    text, instagram = base_content_snapshot(post)
+    if text != orig_text:
+        return True
+    return any(pp_id in instagram and instagram[pp_id] != settings for pp_id, settings in orig_instagram.items())
 
 
 def revert_approved_to_review(post):
@@ -500,6 +545,23 @@ def post_media_types(post, *, excluding=None) -> set[str]:
     return set(attachments.values_list("media_asset__media_type", flat=True).distinct())
 
 
+def platform_post_media_types(platform_post, *, base_media_types=None) -> set[str]:
+    """``usable_media_types`` for what ``platform_post`` will actually publish.
+
+    A platform with its own media (``platform_specific_media``) is judged on
+    that, not on the post's attachments. ``base_media_types`` is the post's
+    answer when the caller already has it (``media_types_by_post``), so rows
+    without an override cost no extra query. An override whose assets are all
+    gone counts as none, as it does in the publisher.
+    """
+    override_assets = platform_post.media_override_assets()
+    if override_assets:
+        return usable_media_types(override_assets)
+    if base_media_types is not None:
+        return base_media_types
+    return post_media_types(platform_post.post)
+
+
 def media_types_by_post(post_ids) -> dict:
     """``post_media_types`` for many posts in one query; absent ids have none."""
     by_post: dict = {}
@@ -547,11 +609,11 @@ def publish_blocker(social_account, *, media_types, platform_extra: dict | None 
 def require_publishable(platform_post, *, media_types=None) -> None:
     """Raise ``ValueError`` if ``platform_post`` is certain to fail at publish time.
 
-    ``media_types`` lets a caller checking many rows answer it for all of them
-    in one query (``media_types_by_post``) instead of one per row.
+    ``media_types`` is the post's attachments' answer, letting a caller checking
+    many rows get it for all of them in one query (``media_types_by_post``)
+    instead of one per row. A row with its own media is judged on that instead.
     """
-    if media_types is None:
-        media_types = post_media_types(platform_post.post)
+    media_types = platform_post_media_types(platform_post, base_media_types=media_types)
     reason = publish_blocker(
         platform_post.social_account,
         media_types=media_types,
@@ -575,6 +637,10 @@ def media_change_blocker(post, *, media_types_after) -> str:
 
     children = post.platform_posts.filter(status=PlatformPost.Status.SCHEDULED).select_related("social_account")
     for child in children:
+        # A platform with its own media never publishes the post's attachments,
+        # so changing them can't strand it (unless every asset of its own is gone).
+        if child.media_override_assets():
+            continue
         if media_blocker(child.social_account, media_types=media_types_after):
             platform = child.social_account.get_platform_display()
             need = "a video" if is_video_only(child.social_account.platform) else "an image or a video"
@@ -656,3 +722,54 @@ def set_instagram_options(post, options: dict | None, *, media_types: list[str] 
         pp.platform_extra = extra
         pp.save(update_fields=["platform_extra", "updated_at"])
     return bool(changes)
+
+
+def annotate_channel_media(posts, workspace) -> None:
+    """Tell review surfaces what media each channel of each post will publish.
+
+    Sets ``post.channel_media`` to ``None`` when every channel publishes the
+    post's attachments (what those surfaces already show). Otherwise to one
+    ``{"channels", "assets", "own"}`` group per distinct media set, in channel
+    order, so a reviewer approves the media that goes live: e.g. Facebook with
+    the post's 1:1 image, Instagram with its own 4:5. Also sets
+    ``post.lead_media_asset``: the post's first attachment, else the first asset
+    a channel publishes of its own.
+
+    Expects ``platform_posts__social_account`` and
+    ``media_attachments__media_asset`` prefetched; the overrides of every post
+    resolve in one query.
+    """
+    from apps.composer.models import resolve_media_assets
+
+    override_ids = list(
+        dict.fromkeys(aid for post in posts for pp in post.platform_posts.all() for aid in pp.media_override_ids)
+    )
+    by_id = {str(a.id): a for a in resolve_media_assets(override_ids, workspace)} if override_ids else {}
+    for post in posts:
+        shared = [pm.media_asset for pm in post.media_attachments.all()]
+        children = list(post.platform_posts.all())
+        platform_counts: dict[str, int] = {}
+        for pp in children:
+            platform_counts[pp.social_account.platform] = platform_counts.get(pp.social_account.platform, 0) + 1
+        groups: dict[tuple, dict] = {}
+        has_own = False
+        for pp in children:
+            own = [by_id[aid] for aid in pp.media_override_ids if aid in by_id]
+            has_own = has_own or bool(own)
+            assets = own or shared
+            account = pp.social_account
+            label = account.get_platform_display()
+            if platform_counts[account.platform] > 1:
+                label = f"{label} · {account.account_name}"
+            group = groups.setdefault(
+                (bool(own), tuple(str(a.id) for a in assets)), {"channels": [], "assets": assets, "own": bool(own)}
+            )
+            group["channels"].append(label)
+        post.channel_media = (
+            [{**group, "channels": ", ".join(group["channels"])} for group in groups.values()] if has_own else None
+        )
+        post.lead_media_asset = (
+            shared[0]
+            if shared
+            else next((group["assets"][0] for group in (post.channel_media or []) if group["assets"]), None)
+        )

@@ -31,11 +31,13 @@ from apps.common.validators import (
     safe_xml_fromstring,
 )
 from apps.media_library.models import MediaAsset
-from apps.members.decorators import require_permission
+from apps.media_library.validators import ALLOWED_MIME_TYPES, get_accepted_file_types, sniff_mime
+from apps.members.decorators import membership_permissions, require_permission, require_post_edit
 from apps.members.models import WorkspaceMembership
 from apps.social_accounts.models import SocialAccount
 from apps.workspaces.models import Workspace
 from providers import is_video_only, requires_media
+from providers.instagram_publish import clean_collaborators, collaborators_error
 from providers.tiktok import VALID_PRIVACY_LEVELS as TIKTOK_PRIVACY_LEVELS
 
 from .forms import ContentCategoryForm, PostForm
@@ -51,19 +53,22 @@ from .models import (
     PostTemplate,
     PostVersion,
     Tag,
+    normalize_media_ids,
+    resolve_media_assets,
 )
 from .services import (
-    base_content_snapshot as _base_content_snapshot,
-)
-from .services import (
+    _require_approval_gate_passes,
     media_blocker,
     media_change_blocker,
+    platform_post_media_types,
     post_media_types,
     publish_blocker,
     require_publishable,
     usable_media_types,
 )
+from .services import base_content_snapshot as _base_content_snapshot
 from .services import revert_approved_to_review as _revert_approved_to_review
+from .services import reviewable_content_changed as _reviewable_content_changed
 from .services import sync_workspace_tags as _sync_tags_to_model
 from .status import READONLY_STATUSES, derive_post_status
 
@@ -240,6 +245,57 @@ def _readonly_rejection(request, post):
     )
 
 
+def _posted_media_override(request, account_id, workspace):
+    """The media the composer submitted for one account's own use, as assets.
+
+    ``None`` when the form had no media panel for the account (a save from
+    somewhere other than the composer), so whatever is stored must be left
+    alone. Otherwise the assets in order; an empty list means the account uses
+    the post's media.
+    """
+    if f"override_media_panel_{account_id}" not in request.POST:
+        return None
+    ids = normalize_media_ids(request.POST.get(f"override_media_{account_id}", ""))
+    return resolve_media_assets(ids, workspace)
+
+
+# Instagram crops feed images to between 4:5 (portrait) and 1.91:1 (landscape),
+# so the preview shows an image at its own ratio, clamped to that range.
+_IG_FEED_MIN_RATIO = 4 / 5
+_IG_FEED_MAX_RATIO = 1.91
+
+
+def _preview_media_item(asset):
+    """What the preview panel (and the composer's media state) needs for one asset.
+
+    A document previews as its first-page thumbnail; ``file_url`` is the PDF
+    itself, opened in a new tab to read it.
+    """
+    file_url = asset.file.url if asset.file else ""
+    thumbnail_url = asset.thumbnail.url if asset.thumbnail else ""
+    is_document = asset.media_type == "document"
+    item = {
+        "id": str(asset.id),
+        "url": thumbnail_url if is_document else file_url,
+        "file_url": file_url,
+        "is_document": is_document,
+        # A video's own file can't stand in for its thumbnail in an <img>:
+        # leave it blank so the composer draws a <video> frame instead.
+        "thumb_url": thumbnail_url or ("" if asset.is_video or is_document else file_url),
+        "is_video": asset.is_video,
+        "media_type": asset.media_type,
+        "filename": asset.filename,
+        "width": asset.width or 0,
+        "height": asset.height or 0,
+        "duration": asset.duration or 0,
+        "ig_aspect": "",
+    }
+    if not asset.is_video and asset.width and asset.height:
+        ratio = min(max(asset.width / asset.height, _IG_FEED_MIN_RATIO), _IG_FEED_MAX_RATIO)
+        item["ig_aspect"] = f"{ratio:.4f}"
+    return item
+
+
 def _sync_platform_posts(request, post, workspace, initial_status=None):
     """Sync platform post selections from form data.
 
@@ -270,6 +326,15 @@ def _sync_platform_posts(request, post, workspace, initial_status=None):
         pp.platform_specific_caption = override_caption if override_caption else None
         pp.platform_specific_first_comment = override_comment if override_comment else None
 
+        # This account's own media (e.g. a 4:5 image for Instagram while
+        # Facebook keeps the post's 1:1). Stored only as ids the workspace may
+        # use; an empty choice clears it so the account uses the post's media.
+        # A published or publishing row keeps the media it actually sent, so
+        # reopening or cloning the post shows that rather than a later edit.
+        override_assets = _posted_media_override(request, acc_id, workspace)
+        if override_assets is not None and pp.status not in PlatformPost.PROTECTED_STATUSES:
+            pp.platform_specific_media = [str(asset.id) for asset in override_assets] or None
+
         # Per-platform extras
         if account.platform == "facebook" and f"facebook_panel_{acc_id}" in request.POST:
             # Gated on the panel's hidden marker, which the composer renders for
@@ -283,7 +348,10 @@ def _sync_platform_posts(request, post, workspace, initial_status=None):
             # that sends a text or image post to Facebook's Reel endpoint.
             extra = {**(pp.platform_extra or {})}
             facebook_post_type = request.POST.get(f"facebook_post_type_{acc_id}", "").strip()
-            media_types = list(post.media_attachments.values_list("media_asset__media_type", flat=True)[:2])
+            if pp.has_media_override:
+                media_types = [asset.media_type for asset in pp.effective_media_assets()[:2]]
+            else:
+                media_types = list(post.media_attachments.values_list("media_asset__media_type", flat=True)[:2])
             has_exactly_one_video = media_types == ["video"]
             if facebook_post_type == "reel" and has_exactly_one_video:
                 extra["post_type"] = "reel"
@@ -361,7 +429,108 @@ def _sync_platform_posts(request, post, workspace, initial_status=None):
                     extra["video_cover_timestamp_ms"] = cover_ms_val
             pp.platform_extra = extra
 
+        elif account.platform in ("instagram", "instagram_login"):
+            _apply_instagram_settings(request, post, pp)
+
         pp.save()
+
+
+def _apply_instagram_settings(request, post, pp):
+    """Copy the composer's Instagram controls for ``pp`` into its platform_extra.
+
+    Shared by the save and the autosave, so an autosave stores exactly what a
+    save would. Leaves saving ``pp`` to the caller.
+
+    Gated on the panel's hidden marker, like Facebook's: only a form that
+    rendered these controls may change what they control, so a non-composer
+    save never wipes the Story choice, the disclosure, the cover or the
+    collaborators.
+    """
+    acc_id = pp.social_account_id
+    if f"instagram_panel_{acc_id}" not in request.POST:
+        return
+    extra = {**(pp.platform_extra or {})}
+    # Meta requires the AI disclosure for realistic AI-made video or
+    # audio. Store it only when on: off is Instagram's default.
+    if request.POST.get(f"instagram_is_ai_generated_{acc_id}") == "true":
+        extra["is_ai_generated"] = True
+    else:
+        extra.pop("is_ai_generated", None)
+    # The cover only means something for a lone video (a Reel). It is
+    # cleared otherwise, so swapping the video can't leave a stale
+    # offset pointing into a different clip. Parsed with int() for the
+    # same reason as TikTok's: isdigit() accepts digits int() rejects.
+    # Judged on what this account publishes: its own media when it has
+    # some (like Facebook's Reel choice), else the post's.
+    if pp.has_media_override:
+        media_types = [asset.media_type for asset in pp.effective_media_assets()[:2]]
+    else:
+        media_types = list(post.media_attachments.values_list("media_asset__media_type", flat=True)[:2])
+    # Story: same contract as the Facebook Reel selector. Recorded only
+    # while exactly one image or video is attached; otherwise (feed, or a
+    # stale choice after the media changed) a Story hint is cleared, so
+    # the post resolves from its media as a feed post, Reel or carousel.
+    # The composer only offers Story, so it leaves any other hint (a
+    # "reel" set through the API) alone.
+    instagram_post_type = request.POST.get(f"instagram_post_type_{acc_id}", "").strip()
+    has_exactly_one_visual = len(media_types) == 1 and media_types[0] in ("image", "video")
+    if instagram_post_type == "story" and has_exactly_one_visual:
+        extra["post_type"] = "story"
+    elif extra.get("post_type") == "story":
+        extra.pop("post_type")
+    cover_ms = request.POST.get(f"instagram_video_cover_timestamp_ms_{acc_id}", "").strip()
+    try:
+        cover_ms_val = int(cover_ms) if cover_ms else -1
+    except ValueError:
+        cover_ms_val = -1
+    if media_types == ["video"] and cover_ms_val >= 0:
+        extra["video_cover_timestamp_ms"] = cover_ms_val
+    else:
+        extra.pop("video_cover_timestamp_ms", None)
+    # save_post has already refused a list Instagram would reject (see
+    # _validate_instagram_collaborators); the check here keeps such a list
+    # from ever being stored, which is all the autosave gets.
+    collaborators = clean_collaborators(request.POST.get(f"instagram_collaborators_{acc_id}", ""))
+    if not collaborators:
+        extra.pop("collaborators", None)
+    elif collaborators_error(collaborators) is None:
+        extra["collaborators"] = collaborators
+    pp.platform_extra = extra
+
+
+def _validate_instagram_collaborators(request, workspace):
+    """Refuse collaborators Instagram would reject, before anything is saved.
+
+    Meta fails the whole container for more than three collaborators or a name
+    it cannot use, so letting them through would only move the error to
+    publish time, possibly hours later and unattended.
+
+    ``instagram_collaborators_pending_<id>`` is text the chip field could not
+    turn into a chip (a malformed name, or one over the limit). It is never
+    stored, but a save with it is refused, so the post doesn't go ahead without
+    a collaborator the author typed. Only the full save checks it: the
+    autosave stores the accepted chips and ignores it.
+    """
+    selected_ids = _parse_selected_account_ids(request.POST.get("selected_accounts", ""))
+    if not selected_ids:
+        return None
+    accounts = SocialAccount.objects.filter(
+        id__in=selected_ids, workspace=workspace, platform__in=("instagram", "instagram_login")
+    )
+    for account in accounts:
+        if f"instagram_panel_{account.id}" not in request.POST:
+            continue
+        names = clean_collaborators(request.POST.get(f"instagram_collaborators_{account.id}", ""))
+        pending = request.POST.get(f"instagram_collaborators_pending_{account.id}", "").strip()
+        error = collaborators_error(names + clean_collaborators(pending))
+        if pending and not error:
+            error = f"Add or remove the collaborator still being typed: {pending}."
+        if error:
+            return JsonResponse(
+                {"errors": {"instagram_collaborators": f"{error} ({account.account_name})"}},
+                status=400,
+            )
+    return None
 
 
 def _validate_pinterest_board_selection(request, post, workspace):
@@ -386,6 +555,47 @@ def _validate_pinterest_board_selection(request, post, workspace):
                 {"errors": {"pinterest_board": f"Select a Pinterest board for {account.account_name}."}},
                 status=400,
             )
+    return None
+
+
+# save_post actions that hand children straight to the publisher. Submit and
+# resubmit only start a review, so they are not among them.
+_DIRECT_SCHEDULE_ACTIONS = frozenset({"schedule", "publish_now", "add_to_queue", "add_to_queue_priority"})
+# A child in one of these has been through review, or is already committed.
+_PAST_REVIEW_STATUSES = frozenset({"approved", "scheduled", "publishing", "published", "failed"})
+
+
+def _approval_gate_rejection(request, workspace, post_id, action):
+    """A 400 when ``action`` would commit an unreviewed child where review is required.
+
+    In the required approval modes "every post must be approved ... before it
+    can go out" (the approvals settings page). The schedule, queue and
+    publish-now actions moved every selected child to ``scheduled`` and created
+    new ones already scheduled, so a contributor's draft reached the publisher
+    unreviewed. This applies to every role, as the REST /schedule route's gate
+    does; selected children that are already approved schedule as before.
+    """
+    if action not in _DIRECT_SCHEDULE_ACTIONS:
+        return None
+    try:
+        _require_approval_gate_passes(workspace)
+    except ValueError as exc:
+        message = str(exc)
+    else:
+        return None
+
+    statuses = {}
+    if post_id:
+        statuses = {
+            str(account_id): status
+            for account_id, status in PlatformPost.objects.filter(post_id=post_id).values_list(
+                "social_account_id", "status"
+            )
+        }
+    # A selected account with no child yet would be created already scheduled.
+    selected = [str(uuid.UUID(a)) for a in _parse_selected_account_ids(request.POST.get("selected_accounts", ""))]
+    if any(statuses.get(account_id) not in _PAST_REVIEW_STATUSES for account_id in selected):
+        return JsonResponse({"errors": {"approval": message}}, status=400)
     return None
 
 
@@ -432,8 +642,24 @@ def _validate_required_media(request, post, workspace, action):
     # Skip the media lookup when no selected platform cares about it.
     if not any(requires_media(account.platform) for account in accounts):
         return None
-    media_types = _composer_media_types(request, post, workspace)
-    blocked = [account for account in accounts if media_blocker(account, media_types=media_types)]
+    post_types = None
+    blocked = []
+    for account in accounts:
+        # An account with its own media is judged on that, not the post's.
+        override_assets = _posted_media_override(request, account.id, workspace)
+        if override_assets:
+            media_types = usable_media_types(override_assets)
+        elif override_assets is None and not post._state.adding:
+            stored = post.platform_posts.filter(social_account=account).first()
+            media_types = platform_post_media_types(stored) if stored and stored.has_media_override else None
+        else:
+            media_types = None
+        if media_types is None:
+            if post_types is None:
+                post_types = _composer_media_types(request, post, workspace)
+            media_types = post_types
+        if media_blocker(account, media_types=media_types):
+            blocked.append(account)
     if not blocked:
         return None
 
@@ -453,6 +679,43 @@ def _validate_required_media(request, post, workspace, action):
     which = "that account" if len(blocked) == 1 else "those accounts"
     sentences.append(f"Add {wanted} to this post, or deselect {which}.")
     return JsonResponse({"errors": {"media": " ".join(sentences)}}, status=400)
+
+
+def _scheduled_override_blocker(request, post, workspace):
+    """A 400 when a submitted media change would strand an already-scheduled channel.
+
+    Saving a draft skips ``_validate_required_media``, but it still writes each
+    channel's own media. Removing a scheduled TikTok row's only video that way
+    would leave it queued to fail, so a changed override on a ``scheduled`` row
+    is held to what the platform needs, as ``media_change_blocker`` holds a
+    change to the post's own media.
+    """
+    if post._state.adding:
+        return None
+    selected = {str(uuid.UUID(a)) for a in _parse_selected_account_ids(request.POST.get("selected_accounts", ""))}
+    children = post.platform_posts.filter(status=PlatformPost.Status.SCHEDULED).select_related("social_account")
+    post_types = None
+    for child in children:
+        if str(child.social_account_id) not in selected:
+            continue
+        override_assets = _posted_media_override(request, child.social_account_id, workspace)
+        if override_assets is None or [str(a.id) for a in override_assets] == child.media_override_ids:
+            continue
+        if override_assets:
+            media_types = usable_media_types(override_assets)
+        else:
+            if post_types is None:
+                post_types = post_media_types(post)
+            media_types = post_types
+        if media_blocker(child.social_account, media_types=media_types):
+            platform = child.social_account.get_platform_display()
+            need = "a video" if is_video_only(child.social_account.platform) else "an image or a video"
+            message = (
+                f"This post is scheduled to {platform}, which needs {need}. "
+                f"Keep one in its media, or unschedule it for {platform} first."
+            )
+            return JsonResponse({"errors": {"media": message}}, status=400)
+    return None
 
 
 def _save_version(post, user):
@@ -475,6 +738,7 @@ def _save_version(post, user):
                 "title_override": pp.platform_specific_title,
                 "caption_override": pp.platform_specific_caption,
                 "first_comment_override": pp.platform_specific_first_comment,
+                "media_override": pp.media_override_ids,
                 "platform_extra": authored_youtube_settings(pp.platform_extra)
                 if pp.social_account.platform == "youtube"
                 else pp.platform_extra or {},
@@ -784,13 +1048,30 @@ def compose(request, workspace_id, post_id=None):
     ]
 
     # Build media_items for the initial preview render
-    media_items = []
-    for att in media_attachments:
-        asset = att.media_asset
-        media_items.append(_preview_media_item(asset))
+    media_items = [_preview_media_item(att.media_asset) for att in media_attachments]
     if not media_items:
-        for asset in pending_assets:
-            media_items.append(_preview_media_item(asset))
+        media_items = [_preview_media_item(asset) for asset in pending_assets]
+
+    # Saved per-account overrides, so reopening a post shows them (and a save
+    # keeps them) instead of an empty "Customize" panel that clears them.
+    platform_overrides = {}
+    override_asset_ids = list(dict.fromkeys(aid for pp in platform_post_list for aid in pp.media_override_ids))
+    override_assets_by_id = (
+        {str(a.id): a for a in resolve_media_assets(override_asset_ids, workspace)} if override_asset_ids else {}
+    )
+    for pp in platform_post_list:
+        override_media = [
+            _preview_media_item(override_assets_by_id[aid])
+            for aid in pp.media_override_ids
+            if aid in override_assets_by_id
+        ]
+        if pp.platform_specific_title is None and pp.platform_specific_caption is None and not override_media:
+            continue
+        platform_overrides[str(pp.social_account_id)] = {
+            "title": pp.platform_specific_title or "",
+            "caption": pp.platform_specific_caption or "",
+            "media": override_media,
+        }
 
     # Resolve thumbnail/cover image URLs for per-account assets already saved
     thumb_ids = [
@@ -824,6 +1105,7 @@ def compose(request, workspace_id, post_id=None):
         "social_accounts": social_accounts,
         "selected_account_ids": [str(aid) for aid in selected_account_ids],
         "platform_extras": platform_extras,
+        "platform_overrides": platform_overrides,
         "media_attachments": media_attachments,
         "media_items": media_items,
         "char_limits": char_limits,
@@ -855,6 +1137,9 @@ def compose(request, workspace_id, post_id=None):
         "failed_first_comments": failed_first_comments,
         "unsplash_enabled": bool(settings.UNSPLASH_ACCESS_KEY),
         "studio_url": f"{settings.STUDIO_URL}/p/{post.id}" if post and settings.STUDIO_URL else "",
+        # The file picker offers what upload_media will accept (it validates by
+        # the bytes, through the media library), PDFs included: LinkedIn publishes them as document posts.
+        "media_input_accept": get_accepted_file_types("image", "video", "document"),
     }
     return render(request, "composer/compose.html", context)
 
@@ -897,6 +1182,28 @@ def _transition_post_children(post, target, *, allow_via_draft=True, only=None):
         except ValueError:
             skipped.append(pp)
     return moved, skipped
+
+
+def _revert_if_content_changed(post, orig_content):
+    """Send approved children back for review when this save changed reviewable content.
+
+    ``orig_content`` is the ``_base_content_snapshot`` taken before the save
+    (``None`` for a new post). Returns the reverted children, so a publish
+    action in the same save can leave them out instead of scheduling the
+    just-edited, no-longer-approved content.
+    """
+    if not _reviewable_content_changed(post, orig_content):
+        return []
+    return _revert_approved_to_review(post)
+
+
+def _without_reverted(post, only, reverted):
+    """``only`` (``None`` = every child) minus the children in ``reverted``."""
+    if not reverted:
+        return only
+    reverted_ids = {str(pp.id) for pp in reverted}
+    candidates = only if only is not None else [pp.id for pp in post.platform_posts.all()]
+    return [pid for pid in candidates if str(pid) not in reverted_ids]
 
 
 def _platform_status_map(post):
@@ -979,6 +1286,11 @@ def save_post(request, workspace_id, post_id=None):
         _orig_content = None
         form = PostForm(request.POST)
 
+    # Before anything is saved: a refused schedule must not half-apply.
+    approval_error = _approval_gate_rejection(request, workspace, post_id, action)
+    if approval_error is not None:
+        return approval_error
+
     if not form.is_valid():
         return JsonResponse({"errors": form.errors}, status=400)
 
@@ -991,7 +1303,13 @@ def save_post(request, workspace_id, post_id=None):
     if pinterest_board_error is not None:
         return pinterest_board_error
 
+    collaborators_error_response = _validate_instagram_collaborators(request, workspace)
+    if collaborators_error_response is not None:
+        return collaborators_error_response
+
     media_error = _validate_required_media(request, post, workspace, action)
+    if media_error is None and action not in _PUBLISH_COMMITTING_ACTIONS:
+        media_error = _scheduled_override_blocker(request, post, workspace)
     if media_error is not None:
         return media_error
 
@@ -1050,6 +1368,11 @@ def save_post(request, workspace_id, post_id=None):
         # Ensure PlatformPost rows exist for every selected account before the
         # queue service writes per-platform scheduled_at values.
         _sync_platform_posts(request, post, workspace, initial_status="draft")
+        # Edited approved content goes back for review before any slot is
+        # written, as it does for Schedule / Publish Now below.
+        reverted = _revert_if_content_changed(post, _orig_content)
+        reverted_accounts = {pp.social_account_id for pp in reverted}
+        queues = [q for q in queues if q.social_account_id not in reverted_accounts]
         # "Next Available" always places the post in the queue's soonest open
         # slot. It deliberately ignores the Schedule-panel date/time: those
         # inputs are prefilled from the post's own scheduled_at/proposed time
@@ -1063,7 +1386,9 @@ def save_post(request, workspace_id, post_id=None):
                 for q in queues:
                     add_to_queue(post, q)
                 # Transition every child whose scheduled_at was filled in.
-                _transition_post_children(post, "scheduled", only=_scoped_platform_post_ids(request, post))
+                _transition_post_children(
+                    post, "scheduled", only=_without_reverted(post, _scoped_platform_post_ids(request, post), reverted)
+                )
         except QueueFullError:
             return JsonResponse({"errors": {"queue": _QUEUE_FULL_MSG}}, status=400)
         _save_version(post, request.user)
@@ -1089,12 +1414,18 @@ def save_post(request, workspace_id, post_id=None):
         post.proposed_publish_at = None
         post.save()
         _sync_platform_posts(request, post, workspace, initial_status="draft")
+        # Edited approved content goes back for review first (see add_to_queue above).
+        reverted = _revert_if_content_changed(post, _orig_content)
+        reverted_accounts = {pp.social_account_id for pp in reverted}
+        queues = [q for q in queues if q.social_account_id not in reverted_accounts]
         try:
             # One transaction across every queue (see add_to_queue above).
             with transaction.atomic():
                 for q in queues:
                     add_to_queue(post, q, priority=True)
-                _transition_post_children(post, "scheduled", only=_scoped_platform_post_ids(request, post))
+                _transition_post_children(
+                    post, "scheduled", only=_without_reverted(post, _scoped_platform_post_ids(request, post), reverted)
+                )
         except QueueFullError:
             return JsonResponse({"errors": {"queue": _QUEUE_FULL_MSG}}, status=400)
         _save_version(post, request.user)
@@ -1227,20 +1558,14 @@ def save_post(request, workspace_id, post_id=None):
     # publish target — otherwise a schedule/publish_now in the *same* save would
     # push the just-edited (no-longer-approved) content straight to scheduled.
     # Only ``approved`` children are reverted; anything else is a no-op.
-    content_changed = _orig_content is not None and _base_content_snapshot(post) != _orig_content
-    reverted_ids = {str(pp.id) for pp in _revert_approved_to_review(post)} if content_changed else set()
+    reverted = _revert_if_content_changed(post, _orig_content)
 
     # Move existing children to the requested target state (no-op for save_draft —
     # children that are already mid-workflow stay put). Children just reverted for
     # re-review are excluded so a same-save publish action can't drag them back
     # out of review.
     if pending_target:
-        if reverted_ids:
-            candidates = scoped_ids if scoped_ids is not None else [pp.id for pp in post.platform_posts.all()]
-            target_only = [pid for pid in candidates if str(pid) not in reverted_ids]
-        else:
-            target_only = scoped_ids
-        _transition_post_children(post, pending_target, only=target_only)
+        _transition_post_children(post, pending_target, only=_without_reverted(post, scoped_ids, reverted))
 
     # Save version
     _save_version(post, request.user)
@@ -1265,15 +1590,65 @@ def save_post(request, workspace_id, post_id=None):
     return redirect("composer:compose_edit", workspace_id=workspace.id, post_id=post.id)
 
 
+# Outcomes the publisher records, never editorial choices. A hand-set
+# ``published`` stamps ``published_at`` on a post no platform ever received.
+_PUBLISHER_ONLY_TARGETS = frozenset({"published", "failed"})
+
+
+def _sync_parent_schedule(post):
+    """Re-derive ``Post.scheduled_at`` unless a committed child still leans on it.
+
+    A scheduled or publishing child with a null ``scheduled_at`` (the chip used
+    to commit them that way) publishes at the parent's time through the
+    publisher's ``Coalesce(scheduled_at, post__scheduled_at)`` fallback;
+    re-deriving the parent from the other children's times would move or clear
+    it under that child.
+    """
+    from .services import sync_post_scheduled_at
+
+    leaning_on_parent = post.platform_posts.filter(
+        status__in=("scheduled", "publishing"), scheduled_at__isnull=True
+    ).exists()
+    if not leaning_on_parent:
+        sync_post_scheduled_at(post)
+
+
+def _unschedule_drafted_child(pp):
+    """Persist a child just moved to draft, and take it off the schedule.
+
+    A bare status save left the draft on the calendar at its old time and still
+    holding its queue slot. Clears the child's ``scheduled_at`` and drops its
+    QueueEntry, as the service's draft path does, then re-derives the parent's
+    time (see ``_sync_parent_schedule``). When that leaves the post with no
+    committed time, the one it was meant to go out at is kept as the draft-stage
+    proposal, so scheduling the child again restores it instead of committing a
+    row the publisher can never pick up.
+    """
+    from apps.calendar.models import QueueEntry
+
+    post = pp.post
+    previous_time = pp.scheduled_at or post.scheduled_at
+    pp.scheduled_at = None
+    with transaction.atomic():
+        pp.save(update_fields=[*PlatformPost.TRANSITION_FIELDS, "scheduled_at", "updated_at"])
+        QueueEntry.objects.filter(post=post, queue__social_account=pp.social_account).delete()
+        _sync_parent_schedule(post)
+        if post.scheduled_at is None and post.proposed_publish_at is None and previous_time is not None:
+            post.proposed_publish_at = previous_time
+            post.save(update_fields=["proposed_publish_at", "updated_at"])
+
+
 @login_required
+@require_permission("create_posts")
 @require_POST
 def transition_platform_post(request, workspace_id, post_id, platform_post_id):
     """Transition a single PlatformPost to a target editorial status.
 
     Used by the composer's per-account chip menu so the user can take a single
     social account in/out of draft, schedule, etc. without affecting siblings.
-    Permission rules mirror save_post: ``approve_posts`` is required for any
-    approval-stage target; ``publish_directly`` is required for scheduled.
+    Permission rules mirror save_post: the caller must be able to edit the post
+    at all, ``approve_posts`` is required for any approval-stage target, and
+    ``publish_directly`` for scheduled.
     """
     workspace = _get_workspace(request, workspace_id)
     pp = get_object_or_404(
@@ -1282,12 +1657,14 @@ def transition_platform_post(request, workspace_id, post_id, platform_post_id):
         post_id=post_id,
         post__workspace=workspace,
     )
+    require_post_edit(request, pp.post)
     target = (request.POST.get("target_status") or "").strip()
     if not target:
         return JsonResponse({"error": "target_status required"}, status=400)
+    if target in _PUBLISHER_ONLY_TARGETS:
+        return JsonResponse({"error": f"A post can't be marked {target} by hand."}, status=400)
 
-    membership = request.workspace_membership
-    perms = membership.effective_permissions if membership else {}
+    perms = membership_permissions(request)
     approval_states = {"approved", "pending_review", "pending_client", "changes_requested", "rejected"}
     if target in ("scheduled", "publishing") and not perms.get("publish_directly", False):
         raise PermissionDenied("You do not have permission to schedule this post.")
@@ -1298,6 +1675,16 @@ def transition_platform_post(request, workspace_id, post_id, platform_post_id):
         return JsonResponse({"ok": True, "status": pp.status, "noop": True})
 
     if target in ("scheduled", "publishing"):
+        # A draft has not been through review. Where the workspace requires
+        # approval, committing one straight to the publisher would skip it —
+        # the same gate the REST /schedule route applies via the service.
+        # ``approved`` (and a ``failed`` retry, which got there via publishing)
+        # has passed the gate already.
+        if pp.status == "draft":
+            try:
+                _require_approval_gate_passes(workspace)
+            except ValueError as exc:
+                return JsonResponse({"error": str(exc)}, status=400)
         # save_post's own checks never see this endpoint: it moves one row
         # straight to the publisher, so a failed image-only TikTok row could
         # otherwise be "retried" into the same failure.
@@ -1306,20 +1693,53 @@ def transition_platform_post(request, workspace_id, post_id, platform_post_id):
         except ValueError as exc:
             return JsonResponse({"error": str(exc)}, status=400)
 
+    if target == "draft":
+        try:
+            pp.transition_to("draft")
+        except ValueError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
+        _unschedule_drafted_child(pp)
+        return JsonResponse({"ok": True, "status": pp.status, "platform_post_id": str(pp.id)})
+
+    publish_at = None
+    if target == "scheduled":
+        # The publisher only picks a scheduled row whose own time, or else the
+        # parent's, is due; one with neither is never published. Take the
+        # child's time, then the post's, then the draft-stage proposal (which
+        # is where a chip-drafted child's time is kept). A failed row with no
+        # time is a retry, so it goes now.
+        publish_at = pp.scheduled_at or pp.post.scheduled_at or pp.post.proposed_publish_at
+        if publish_at is None and pp.status == "failed":
+            publish_at = timezone.now()
+        if publish_at is None:
+            return JsonResponse(
+                {"error": "Pick a publish time in the composer before scheduling this post."}, status=400
+            )
+
     try:
         pp.transition_to(target)
     except ValueError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
-    pp.save(update_fields=[*PlatformPost.TRANSITION_FIELDS, "updated_at"])
-    # Committing a child to publishing obsoletes any draft-stage proposal.
-    # Clear it directly rather than via sync_post_scheduled_at: this view sets
-    # ``scheduled`` WITHOUT a ``scheduled_at``, and the publisher relies on the
-    # ``Coalesce(scheduled_at, post__scheduled_at)`` fallback — recomputing the
-    # Post.scheduled_at aggregate here could strand a post that depends on it.
-    if target in ("scheduled", "publishing", "published") and pp.post.proposed_publish_at is not None:
-        pp.post.proposed_publish_at = None
-        pp.post.save(update_fields=["proposed_publish_at", "updated_at"])
+    update_fields = [*PlatformPost.TRANSITION_FIELDS, "updated_at"]
+    if publish_at is not None and pp.scheduled_at is None:
+        # Pin the time on the child instead of leaning on the parent's.
+        pp.scheduled_at = publish_at
+        update_fields.append("scheduled_at")
+    with transaction.atomic():
+        pp.save(update_fields=update_fields)
+        if target == "scheduled":
+            # Also drops the now-obsolete proposal once a committed time exists.
+            _sync_parent_schedule(pp.post)
+        # Committing a child to publishing obsoletes any draft-stage proposal.
+        if pp.post.proposed_publish_at is not None:
+            pp.post.proposed_publish_at = None
+            pp.post.save(update_fields=["proposed_publish_at", "updated_at"])
     return JsonResponse({"ok": True, "status": pp.status, "platform_post_id": str(pp.id)})
+
+
+# Statuses whose per-platform media an autosave may write: not yet in review or
+# scheduled, so a change needs no re-approval or media check.
+_AUTOSAVE_MEDIA_STATUSES = frozenset({"draft", "changes_requested", "rejected"})
 
 
 @login_required
@@ -1396,14 +1816,37 @@ def autosave(request, workspace_id, post_id=None):
     selected_ids = _parse_selected_account_ids(request.POST.get("selected_accounts", ""))
     _remove_deselected_platform_posts(request, post, selected_ids)
     for acc_id in selected_ids:
-        PlatformPost.objects.get_or_create(
+        pp, _created = PlatformPost.objects.get_or_create(
             post=post,
             social_account_id=acc_id,
         )
+        # A draft's own media is kept like its text, through the same panel
+        # marker as the full save. Rows further along wait for that save, which
+        # checks the media (scheduled) or the review (approved) first.
+        if pp.status in _AUTOSAVE_MEDIA_STATUSES:
+            override_assets = _posted_media_override(request, acc_id, workspace)
+            override_ids = [str(asset.id) for asset in override_assets or []] or None
+            if override_assets is not None and override_ids != pp.platform_specific_media:
+                pp.platform_specific_media = override_ids
+                pp.save(update_fields=["platform_specific_media", "updated_at"])
+
+    # Instagram's settings go through the save's own rules here too: they decide
+    # whether the post goes out as a Story at all, so an autosave that said
+    # "Saved" while dropping them could publish a different format than shown.
+    # Published or publishing rows are history and stay as they went out.
+    instagram_rows = post.platform_posts.filter(
+        social_account_id__in=selected_ids,
+        social_account__platform__in=("instagram", "instagram_login"),
+    ).exclude(status__in=PlatformPost.PROTECTED_STATUSES)
+    for pp in instagram_rows:
+        before = pp.platform_extra
+        _apply_instagram_settings(request, post, pp)
+        if pp.platform_extra != before:
+            pp.save(update_fields=["platform_extra", "updated_at"])
 
     # Option A: an autosave that changed an approved post's content reverts it to
     # pending_review so edited content can't publish without a fresh review.
-    if orig_content is not None and _base_content_snapshot(post) != orig_content:
+    if _reviewable_content_changed(post, orig_content):
         _revert_approved_to_review(post)
 
     return HttpResponse(
@@ -1413,18 +1856,37 @@ def autosave(request, workspace_id, post_id=None):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def preview(request, workspace_id):
     """Live preview endpoint - renders platform-specific preview from form state.
 
     Called via HTMX with debounced POST from the composer.
-    Stateless - no DB queries except social account lookup.
+    Stateless - no DB queries except social account and media lookups.
     """
     workspace = _get_workspace(request, workspace_id)
     title = request.POST.get("title", "")
     caption = request.POST.get("caption", "")
     first_comment = request.POST.get("first_comment", "")
     selected_ids = _parse_selected_account_ids(request.POST.get("selected_accounts", ""))
+
+    # The post's media: its attachments once saved, else the session's pending uploads.
+    media_items = []
+    post_id_str = request.POST.get("_autosave_post_id", "")
+    if post_id_str:
+        try:
+            post_obj = Post.objects.get(id=post_id_str, workspace=workspace)
+            for att in post_obj.media_attachments.select_related("media_asset").all():
+                media_items.append(_preview_media_item(att.media_asset))
+        except (Post.DoesNotExist, ValidationError, ValueError):
+            pass
+
+    if not media_items:
+        session_key = f"pending_media_{workspace.id}"
+        pending_ids = request.session.get(session_key, [])
+        if pending_ids:
+            for asset in MediaAsset.objects.filter(id__in=pending_ids, workspace=workspace):
+                media_items.append(_preview_media_item(asset))
 
     # Build preview data per platform
     previews = []
@@ -1442,6 +1904,19 @@ def preview(request, workspace_id):
             # Counted after escaping, so the badge matches what gets published.
             char_count = account.caption_wire_length(effective_caption)
             field_config = account.field_config
+            override_assets = _posted_media_override(request, account.id, workspace)
+            # This account's own media when it has some, else the post's.
+            account_media = [_preview_media_item(a) for a in override_assets] if override_assets else media_items
+            # An Instagram Story takes exactly one image or video, as the save
+            # enforces; with anything else the choice is dropped and the post
+            # previews as a feed post, Reel or carousel. Judged on what this
+            # account publishes, so its own media decides.
+            is_story = (
+                account.platform in ("instagram", "instagram_login")
+                and request.POST.get(f"instagram_post_type_{account.id}") == "story"
+                and len(account_media) == 1
+                and account_media[0]["media_type"] in ("image", "video")
+            )
             previews.append(
                 {
                     "account": account,
@@ -1455,31 +1930,11 @@ def preview(request, workspace_id):
                     if len(effective_caption) > char_limit
                     else effective_caption,
                     "needs_title": field_config["needs_title"],
+                    "media_items": account_media,
+                    "has_media_override": bool(override_assets),
+                    "is_story": is_story,
                 }
             )
-
-    # Gather media for preview - check pending session media or post attachments
-    from apps.media_library.models import MediaAsset
-
-    media_items = []
-    post_id_str = request.POST.get("_autosave_post_id", "")
-
-    if post_id_str:
-        try:
-            post_obj = Post.objects.get(id=post_id_str, workspace=workspace)
-            for att in post_obj.media_attachments.select_related("media_asset").all():
-                asset = att.media_asset
-                media_items.append(_preview_media_item(asset))
-        except Post.DoesNotExist:
-            pass
-
-    if not media_items:
-        # Check session pending media
-        session_key = f"pending_media_{workspace.id}"
-        pending_ids = request.session.get(session_key, [])
-        if pending_ids:
-            for asset in MediaAsset.objects.filter(id__in=pending_ids, workspace=workspace):
-                media_items.append(_preview_media_item(asset))
 
     return render(
         request,
@@ -1541,6 +1996,7 @@ def thumbnail_picker(request, workspace_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def thumbnail_upload(request, workspace_id):
     """Upload an image from the local machine to the media library and return
@@ -1554,23 +2010,10 @@ def thumbnail_upload(request, workspace_id):
     if not uploaded_file:
         return JsonResponse({"error": "No file provided"}, status=400)
 
-    content_type = uploaded_file.content_type or ""
-    if not content_type.startswith("image/"):
-        return JsonResponse({"error": "Only image files are allowed"}, status=400)
-
-    from apps.media_library.models import MediaAsset
-
-    asset = MediaAsset.objects.create(
-        organization=workspace.organization,
-        workspace=workspace,
-        uploaded_by=request.user,
-        file=uploaded_file,
-        filename=uploaded_file.name,
-        media_type=MediaAsset.MediaType.IMAGE,
-        mime_type=content_type,
-        file_size=uploaded_file.size,
-        source="upload",
-    )
+    try:
+        asset = _store_composer_upload(request, workspace, uploaded_file, images_only=True)
+    except _UploadRejectedError as exc:
+        return JsonResponse({"error": str(exc)}, status=exc.status)
 
     url = ""
     if asset.thumbnail:
@@ -1585,6 +2028,51 @@ def thumbnail_upload(request, workspace_id):
             "filename": asset.filename,
         }
     )
+
+
+@login_required
+@require_GET
+def override_media_picker(request, workspace_id):
+    """Library picker for one account's own media (images, GIFs and videos).
+
+    Selecting an asset dispatches a client-side event; nothing is attached to
+    the post server-side. Offers the same assets as the post's media picker.
+    """
+    workspace = _get_workspace(request, workspace_id)
+    assets = (
+        MediaAsset.objects.for_workspace_with_shared(workspace.id, workspace.organization_id)
+        .filter(media_type__in=[MediaAsset.MediaType.IMAGE, MediaAsset.MediaType.GIF, MediaAsset.MediaType.VIDEO])
+        .order_by("-created_at")[:50]
+    )
+    return render(
+        request,
+        "composer/partials/override_media_picker.html",
+        {"assets": assets, "workspace": workspace},
+    )
+
+
+@login_required
+@require_permission("create_posts")
+@require_POST
+def override_media_upload(request, workspace_id):
+    """Upload an image or video to the library for one account's own media.
+
+    Unlike ``upload_media`` it attaches nothing to the post: the composer adds
+    the returned asset to that account's override. Returns the same item shape
+    the composer's preview uses.
+    """
+    workspace = _get_workspace(request, workspace_id)
+    uploaded_file = request.FILES.get("file")
+    if not uploaded_file:
+        return JsonResponse({"error": "No file provided"}, status=400)
+    if sniff_mime(uploaded_file) not in ALLOWED_MIME_TYPES["image"] + ALLOWED_MIME_TYPES["video"]:
+        return JsonResponse({"error": "Only image and video files can be used here"}, status=400)
+    try:
+        asset = _store_composer_upload(request, workspace, uploaded_file)
+    except _UploadRejectedError as exc:
+        return JsonResponse({"error": str(exc)}, status=exc.status)
+    asset.refresh_from_db()
+    return JsonResponse(_preview_media_item(asset))
 
 
 _RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -1917,6 +2405,8 @@ def unsplash_search(request, workspace_id):
 
 
 @login_required
+@require_permission("create_posts")
+@require_permission("upload_media")
 @require_POST
 def unsplash_import(request, workspace_id, post_id=None):
     """Download selected Unsplash photos server-side and attach them as media.
@@ -1949,6 +2439,7 @@ def unsplash_import(request, workspace_id, post_id=None):
     post = None
     if post_id:
         post = get_object_or_404(Post, id=post_id, workspace=workspace)
+        require_post_edit(request, post)
 
     auth_headers = {"Authorization": f"Client-ID {settings.UNSPLASH_ACCESS_KEY}"}
     new_assets = []
@@ -2167,11 +2658,13 @@ def tiktok_creator_info(request, workspace_id, account_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def attach_media(request, workspace_id, post_id):
     """Attach a media asset to a post."""
     workspace = _get_workspace(request, workspace_id)
     post = get_object_or_404(Post, id=post_id, workspace=workspace)
+    require_post_edit(request, post)
     media_asset_id = request.POST.get("media_asset_id")
 
     if not media_asset_id:
@@ -2210,6 +2703,7 @@ def attach_media(request, workspace_id, post_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def attach_pending_media(request, workspace_id):
     """Attach a library media asset as pending (before post is saved)."""
@@ -2243,20 +2737,6 @@ def attach_pending_media(request, workspace_id):
     )
     response["HX-Trigger"] = "previewUpdate"
     return response
-
-
-def _preview_media_item(asset):
-    """Media dict for the preview panel. A document previews as its first-page
-    thumbnail; ``file_url`` is the PDF itself, opened in a new tab to read it."""
-    file_url = asset.file.url if asset.file else ""
-    is_document = asset.media_type == MediaAsset.MediaType.DOCUMENT
-    return {
-        "url": (asset.thumbnail.url if asset.thumbnail else "") if is_document else file_url,
-        "file_url": file_url,
-        "is_video": asset.is_video,
-        "is_document": is_document,
-        "filename": asset.filename,
-    }
 
 
 def _attach_asset_for_composer(request, workspace, asset, post=None):
@@ -2299,7 +2779,56 @@ def _attach_asset_for_composer(request, workspace, asset, post=None):
     return None
 
 
+class _UploadRejectedError(Exception):
+    """A composer upload failed validation; ``status`` is the HTTP code to answer with."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def _store_composer_upload(request, workspace, uploaded_file, *, images_only=False):
+    """Store a composer or idea upload through the media library's own validation.
+
+    ``create_asset`` sniffs the real type from the bytes, renames the stored
+    file to the extension those bytes justify, and enforces the storage quota.
+    Building the ``MediaAsset`` by hand trusted the client's Content-Type and
+    kept the uploader's filename, so "probe.html" claimed as image/jpeg landed
+    in the public media tree as text/html.
+
+    Raises ``PermissionDenied`` without ``upload_media`` (the media library's
+    own upload route requires it) and ``_UploadRejectedError`` for a file that fails
+    validation.
+    """
+    from apps.media_library.quotas import StorageQuotaExceededError
+    from apps.media_library.services import create_asset
+    from apps.media_library.tasks import process_media_asset
+
+    if not membership_permissions(request).get("upload_media", False):
+        raise PermissionDenied("Permission denied: upload_media")
+
+    if images_only and sniff_mime(uploaded_file) not in ALLOWED_MIME_TYPES["image"]:
+        raise _UploadRejectedError("Only image files are allowed")
+
+    try:
+        asset = create_asset(
+            organization=workspace.organization,
+            workspace=workspace,
+            uploaded_file=uploaded_file,
+            uploaded_by=request.user,
+            source="upload",
+        )
+    except ValidationError as exc:
+        raise _UploadRejectedError(" ".join(exc.messages)) from exc
+    except StorageQuotaExceededError as exc:
+        raise _UploadRejectedError("Storage quota exceeded.", status=413) from exc
+
+    process_media_asset(str(asset.id))
+    return asset
+
+
 @login_required
+@require_permission("create_posts")
 @require_POST
 def upload_media(request, workspace_id, post_id=None):
     """Upload a file directly from the composer and optionally attach to a post."""
@@ -2309,37 +2838,19 @@ def upload_media(request, workspace_id, post_id=None):
     if not uploaded_file:
         return JsonResponse({"error": "No file provided"}, status=400)
 
-    from apps.media_library.models import MediaAsset
-
-    # Determine media type
-    content_type = uploaded_file.content_type or ""
-    if content_type.startswith("image/"):
-        media_type = MediaAsset.MediaType.IMAGE
-    elif content_type.startswith("video/"):
-        media_type = MediaAsset.MediaType.VIDEO
-    elif content_type == "image/gif":
-        media_type = MediaAsset.MediaType.GIF
-    else:
-        media_type = MediaAsset.MediaType.DOCUMENT
-
-    asset = MediaAsset.objects.create(
-        organization=workspace.organization,
-        workspace=workspace,
-        uploaded_by=request.user,
-        file=uploaded_file,
-        filename=uploaded_file.name,
-        media_type=media_type,
-        mime_type=content_type,
-        file_size=uploaded_file.size,
-        source="upload",
-    )
-    if media_type == MediaAsset.MediaType.DOCUMENT:
-        from apps.media_library.tasks import process_media_asset
-
-        process_media_asset(str(asset.id))  # first-page thumbnail
-
+    # Authorise the post before anything is stored, so a refused attach can't
+    # leave an orphaned asset behind.
+    post = None
     if post_id:
         post = get_object_or_404(Post, id=post_id, workspace=workspace)
+        require_post_edit(request, post)
+
+    try:
+        asset = _store_composer_upload(request, workspace, uploaded_file)
+    except _UploadRejectedError as exc:
+        return JsonResponse({"error": str(exc)}, status=exc.status)
+
+    if post is not None:
         attachment = _attach_asset_for_composer(request, workspace, asset, post)
         # Option A: changing media on an approved post sends it back for re-approval.
         _revert_approved_to_review(post)
@@ -2369,11 +2880,13 @@ def upload_media(request, workspace_id, post_id=None):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def remove_media(request, workspace_id, post_id, media_id):
     """Remove a media attachment from a post."""
     workspace = _get_workspace(request, workspace_id)
     post = get_object_or_404(Post, id=post_id, workspace=workspace)
+    require_post_edit(request, post)
     attachment = PostMedia.objects.filter(id=media_id, post=post).first()
     if attachment is not None:
         # Taking the last video off a post already scheduled to TikTok, or the
@@ -2401,7 +2914,17 @@ def remove_media(request, workspace_id, post_id, media_id):
     return response
 
 
+def _asset_in_use(asset):
+    """Whether any post or idea still references ``asset``."""
+    return (
+        PostMedia.objects.filter(media_asset=asset).exists()
+        or IdeaMedia.objects.filter(media_asset=asset).exists()
+        or Idea.objects.filter(media_asset=asset).exists()
+    )
+
+
 @login_required
+@require_permission("create_posts")
 @require_POST
 def remove_pending_media(request, workspace_id, asset_id):
     """Remove a pending media asset (before post is saved)."""
@@ -2413,13 +2936,20 @@ def remove_pending_media(request, workspace_id, asset_id):
     session_key = f"pending_media_{workspace.id}"
     pending = request.session.get(session_key, [])
     asset_id_str = str(asset_id)
-    if asset_id_str in pending:
+    was_pending = asset_id_str in pending
+    if was_pending:
         pending.remove(asset_id_str)
         request.session[session_key] = pending
 
-    # Delete the asset and its files from storage (R2)
-    asset = MediaAsset.objects.filter(id=asset_id, workspace=workspace).first()
-    if asset:
+    # Delete the stored file only for this user's own fresh upload that nothing
+    # uses yet. The id comes from the request, and a library asset picked as
+    # pending (attach_pending_media) belongs to the library: deleting it by id
+    # let any contributor destroy a teammate's asset, along with its
+    # attachments on every draft, approved and published post.
+    asset = None
+    if was_pending:
+        asset = MediaAsset.objects.filter(id=asset_id, workspace=workspace, uploaded_by=request.user).first()
+    if asset and not _asset_in_use(asset):
         with contextlib.suppress(Exception):
             delete_asset(asset)
 
@@ -2475,6 +3005,7 @@ def drafts_list(request, workspace_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def post_delete(request, workspace_id, post_id):
     """Delete a post or a single platform post via HTMX.
@@ -2483,11 +3014,18 @@ def post_delete(request, workspace_id, post_id):
     that social account is removed.  If it was the last PlatformPost the parent
     Post is deleted as well.  Without the parameter the entire Post (and all
     its PlatformPosts) is deleted.
+
+    Deleting is editing: own posts need ``create_posts``, anyone else's
+    ``edit_others_posts`` — the same rule the composer applies to opening them.
     """
     workspace = _get_workspace(request, workspace_id)
     post = get_object_or_404(Post, id=post_id, workspace=workspace)
+    require_post_edit(request, post)
 
     account_id = request.GET.get("account") or request.POST.get("account")
+    if account_id and not _is_valid_uuid(account_id):
+        # A malformed id would raise ValidationError in the UUIDField lookup (a 500).
+        return HttpResponse("Invalid account.", status=400)
     if account_id:
         pp = get_object_or_404(PlatformPost, post=post, social_account_id=account_id)
         pp.delete()
@@ -2504,6 +3042,7 @@ def post_delete(request, workspace_id, post_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def clone_post_view(request, workspace_id, post_id):
     """Clone a post into a fresh draft (Clone / Repost) and open the copy.
@@ -2518,11 +3057,6 @@ def clone_post_view(request, workspace_id, post_id):
 
     workspace = _get_workspace(request, workspace_id)
     post = get_object_or_404(Post, id=post_id, workspace=workspace)
-
-    membership = request.workspace_membership
-    perms = membership.effective_permissions if membership else {}
-    if not perms.get("create_posts", False):
-        raise PermissionDenied("You do not have permission to create posts.")
 
     new_post = clone_post(post, author=request.user)
     target = reverse("composer:compose_edit", kwargs={"workspace_id": workspace.id, "post_id": new_post.id})
@@ -2750,33 +3284,6 @@ def _sync_idea_media_attachments(idea, workspace, ordered_asset_ids):
         idea.save(update_fields=["media_asset", "updated_at"])
 
 
-def _create_idea_media_asset(workspace, user, uploaded_file):
-    """Create a MediaAsset from an uploaded file for Idea create/edit flows."""
-    from apps.media_library.models import MediaAsset
-
-    content_type = uploaded_file.content_type or ""
-    if content_type == "image/gif":
-        media_type = MediaAsset.MediaType.GIF
-    elif content_type.startswith("image/"):
-        media_type = MediaAsset.MediaType.IMAGE
-    elif content_type.startswith("video/"):
-        media_type = MediaAsset.MediaType.VIDEO
-    else:
-        media_type = MediaAsset.MediaType.DOCUMENT
-
-    return MediaAsset.objects.create(
-        organization=workspace.organization,
-        workspace=workspace,
-        uploaded_by=user,
-        file=uploaded_file,
-        filename=uploaded_file.name,
-        media_type=media_type,
-        mime_type=content_type,
-        file_size=uploaded_file.size,
-        source="upload",
-    )
-
-
 @login_required
 @require_permission("create_posts")
 def create_landing(request, workspace_id):
@@ -2805,6 +3312,7 @@ def create_landing(request, workspace_id):
         "builtin_templates": get_all_templates(),
         "template_categories": CATEGORIES,
         "feeds": feeds,
+        "media_input_accept": get_accepted_file_types("image", "video"),
     }
     return render(request, "composer/create_landing.html", context)
 
@@ -2819,7 +3327,10 @@ def idea_upload_media(request, workspace_id):
     if not uploaded_file:
         return JsonResponse({"error": "No file provided"}, status=400)
 
-    asset = _create_idea_media_asset(workspace, request.user, uploaded_file)
+    try:
+        asset = _store_composer_upload(request, workspace, uploaded_file)
+    except _UploadRejectedError as exc:
+        return JsonResponse({"error": str(exc)}, status=exc.status)
     return JsonResponse(
         {
             "asset_id": str(asset.id),
@@ -2859,7 +3370,10 @@ def idea_create(request, workspace_id):
     uploaded_file = request.FILES.get("media") or request.FILES.get("file")
     media_asset_id = request.POST.get("media_asset_id", "").strip()
     if uploaded_file:
-        uploaded_asset = _create_idea_media_asset(workspace, request.user, uploaded_file)
+        try:
+            uploaded_asset = _store_composer_upload(request, workspace, uploaded_file)
+        except _UploadRejectedError as exc:
+            return HttpResponse(str(exc), status=exc.status)
         media_asset_ids.append(str(uploaded_asset.id))
     elif not media_asset_ids and media_asset_id:
         from apps.media_library.models import MediaAsset
@@ -2938,7 +3452,10 @@ def idea_edit(request, workspace_id, idea_id):
     uploaded_file = request.FILES.get("media") or request.FILES.get("file")
     uploaded_asset = None
     if uploaded_file:
-        uploaded_asset = _create_idea_media_asset(workspace, request.user, uploaded_file)
+        try:
+            uploaded_asset = _store_composer_upload(request, workspace, uploaded_file)
+        except _UploadRejectedError as exc:
+            return HttpResponse(str(exc), status=exc.status)
         media_asset_ids.append(str(uploaded_asset.id))
     media_asset_ids = _normalize_media_asset_ids(media_asset_ids)
 
@@ -3238,6 +3755,7 @@ def category_list(request, workspace_id):
     workspace = _get_workspace(request, workspace_id)
     categories = ContentCategory.objects.for_workspace(workspace.id)
     form = ContentCategoryForm()
+    perms = membership_permissions(request)
 
     return render(
         request,
@@ -3246,11 +3764,15 @@ def category_list(request, workspace_id):
             "workspace": workspace,
             "categories": categories,
             "form": form,
+            # Mirror the decorators on category_create and category_edit/delete.
+            "can_create_categories": perms.get("create_posts", False),
+            "can_edit_categories": perms.get("create_posts", False) and perms.get("edit_others_posts", False),
         },
     )
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def category_create(request, workspace_id):
     """Create a new content category via HTMX."""
@@ -3273,6 +3795,8 @@ def category_create(request, workspace_id):
 
 
 @login_required
+@require_permission("create_posts")
+@require_permission("edit_others_posts")
 @require_POST
 def category_edit(request, workspace_id, category_id):
     """Edit a content category via HTMX."""
@@ -3291,6 +3815,8 @@ def category_edit(request, workspace_id, category_id):
 
 
 @login_required
+@require_permission("create_posts")
+@require_permission("edit_others_posts")
 @require_POST
 def category_delete(request, workspace_id, category_id):
     """Delete a content category via HTMX."""
@@ -3313,7 +3839,7 @@ def category_delete(request, workspace_id, category_id):
 def template_list(request, workspace_id):
     """Settings page for managing post templates."""
     workspace = _get_workspace(request, workspace_id)
-    templates = PostTemplate.objects.for_workspace(workspace.id).select_related("created_by")
+    templates = list(PostTemplate.objects.for_workspace(workspace.id).select_related("created_by"))
 
     return render(
         request,
@@ -3321,11 +3847,13 @@ def template_list(request, workspace_id):
         {
             "workspace": workspace,
             "templates": templates,
+            "deletable_template_ids": {tpl.id for tpl in templates if _can_delete_template(request, tpl)},
         },
     )
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def save_as_template(request, workspace_id, post_id):
     """Save the current post as a reusable template."""
@@ -3363,12 +3891,23 @@ def save_as_template(request, workspace_id, post_id):
     return redirect("composer:compose_edit", workspace_id=workspace.id, post_id=post.id)
 
 
+def _can_delete_template(request, tpl):
+    """Templates are shared: the creator may delete their own, anyone else needs ``edit_others_posts``."""
+    perms = membership_permissions(request)
+    if not perms.get("create_posts", False):
+        return False
+    return tpl.created_by_id == request.user.id or perms.get("edit_others_posts", False)
+
+
 @login_required
+@require_permission("create_posts")
 @require_POST
 def template_delete(request, workspace_id, template_id):
     """Delete a post template."""
     workspace = _get_workspace(request, workspace_id)
     tpl = get_object_or_404(PostTemplate, id=template_id, workspace=workspace)
+    if not _can_delete_template(request, tpl):
+        raise PermissionDenied("You do not have permission to delete this template.")
     tpl.delete()
 
     return HttpResponse(
@@ -3599,6 +4138,14 @@ def csv_confirm_import(request, workspace_id):
     # rather than scheduled to fail, and the result screen says so.
     drafted_count = 0
     drafted_platforms: set[str] = set()
+    # Where the workspace requires approval nothing goes out unreviewed, so
+    # dated rows land as drafts on their date, for the team to submit.
+    try:
+        _require_approval_gate_passes(workspace)
+    except ValueError:
+        review_required = True
+    else:
+        review_required = False
 
     for row in rows:
         try:
@@ -3632,7 +4179,7 @@ def csv_confirm_import(request, workspace_id):
                     t = datetime.strptime(time_str, "%H:%M").time() if time_str else time_cls(9, 0)
                     naive_dt = datetime.combine(d, t)
                     post.scheduled_at = naive_dt.replace(tzinfo=tz)
-                    initial_pp_status = "scheduled"
+                    initial_pp_status = "draft" if review_required else "scheduled"
 
             # First comment
             if "first_comment" in mapping and mapping["first_comment"] < len(row):
@@ -3702,6 +4249,7 @@ def csv_confirm_import(request, workspace_id):
             "total_rows": len(rows),
             "drafted_count": drafted_count,
             "drafted_platforms": get_text_list(sorted(drafted_platforms), "and"),
+            "review_required": review_required,
         },
     )
 
@@ -3725,6 +4273,7 @@ def tag_list(request, workspace_id):
 
 
 @login_required
+@require_permission("create_posts")
 @require_POST
 def tag_create(request, workspace_id):
     """Create a new tag and return it as JSON."""
