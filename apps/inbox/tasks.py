@@ -71,6 +71,29 @@ def _legacy_platform_message_id(account, platform_message_id: str) -> str | None
     return None
 
 
+# LinkedIn lets an app keep a member's comment for 48 hours and their profile data
+# for 24 (learn.microsoft.com/linkedin/marketing/data-storage-requirements). Both
+# limits here are an hour shorter, counted from when the comment was written.
+_LINKEDIN_PLATFORMS = ("linkedin_personal", "linkedin_company")
+_LINKEDIN_COMMENT_MAX_AGE = timedelta(hours=47)
+_LINKEDIN_NAME_MAX_AGE = timedelta(hours=23)
+_LINKEDIN_ANONYMOUS_NAME = "LinkedIn member"
+
+
+def expire_linkedin_comments():
+    """Delete LinkedIn comments, and before that their authors' names, at LinkedIn's storage limits."""
+    from apps.social_accounts.youtube_compliance import delete_comments, delete_notification_copies
+
+    now = timezone.now()
+    comments = InboxMessage.objects.filter(social_account__platform__in=_LINKEDIN_PLATFORMS)
+    delete_comments(comments.filter(received_at__lte=now - _LINKEDIN_COMMENT_MAX_AGE))
+
+    named = comments.filter(received_at__lte=now - _LINKEDIN_NAME_MAX_AGE).exclude(sender_name=_LINKEDIN_ANONYMOUS_NAME)
+    # The notification's title names the author.
+    delete_notification_copies(named)
+    named.update(sender_name=_LINKEDIN_ANONYMOUS_NAME, sender_avatar_url="")
+
+
 def _provider_failure_details(exc: Exception) -> tuple[int | None, str]:
     """Return safe diagnostics without logging provider payloads or credentials."""
     status = getattr(exc, "status_code", None)
@@ -218,12 +241,16 @@ class InboxSyncEngine:
     """Syncs inbox messages from all connected social accounts."""
 
     def run_cycle(self):
-        """Run one full inbox cycle: poll every connected account, then check SLAs.
+        """Run one full inbox cycle: expire LinkedIn comments, poll every connected account, then check SLAs.
 
         Single shared entry point for the ``run_inbox_sync`` management command
         and the recurring ``run_inbox_sync_cycle`` background task, so the two
         never diverge.
         """
+        try:
+            expire_linkedin_comments()
+        except Exception:
+            logger.exception("Could not expire LinkedIn comments")
         self.sync_all()
         self.check_sla()
 
@@ -489,6 +516,9 @@ class InboxSyncEngine:
         # ago it came. Not a deep sweep's: it finds late, old replies, which
         # notify only when recent, as before.
         imported_before = account.platform == "youtube" and account.inbox_last_deep_sweep_at is not None and not deep
+        # LinkedIn comments expire, so an empty inbox doesn't mean a first import.
+        if account.platform in _LINKEDIN_PLATFORMS and account.inbox_last_polled_at is not None:
+            imported_before = True
         next_page_token = None
         routine_page_token = None
         history_message_ids: set[int] = set()
@@ -752,6 +782,12 @@ class InboxSyncEngine:
             "received_at": msg.timestamp,
             "extra": msg.extra,
         }
+        if account.platform in _LINKEDIN_PLATFORMS:
+            age = timezone.now() - msg.timestamp
+            if age >= _LINKEDIN_COMMENT_MAX_AGE:
+                return
+            if age >= _LINKEDIN_NAME_MAX_AGE:
+                defaults.update(sender_name=_LINKEDIN_ANONYMOUS_NAME, sender_avatar_url="")
         if account.platform == "youtube":
             from apps.social_accounts.models import SocialAccount
 
