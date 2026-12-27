@@ -1702,7 +1702,7 @@ def test_a_linkedin_comment_stored_under_its_numeric_id_is_rekeyed_not_duplicate
         sender_name="Customer",
         body="Great post",
         message_type=InboxMessage.MessageType.COMMENT,
-        received_at=timezone.now() - timedelta(days=2),
+        received_at=timezone.now() - timedelta(hours=2),
         status=InboxMessage.Status.RESOLVED,
         assigned_to=user,
         extra={"post_urn": "urn:li:share:555", "comment_urn": "7400000000000000001"},
@@ -1710,7 +1710,7 @@ def test_a_linkedin_comment_stored_under_its_numeric_id_is_rekeyed_not_duplicate
     urn = "urn:li:comment:(urn:li:activity:999,7400000000000000001)"
 
     with patch.object(InboxSyncEngine, "_notify_new_message") as notify_new:
-        InboxSyncEngine()._upsert_message(account, _linkedin_comment(urn, minutes_ago=2 * 24 * 60))
+        InboxSyncEngine()._upsert_message(account, _linkedin_comment(urn, minutes_ago=2 * 60))
 
     rows = InboxMessage.objects.filter(social_account=account)
     assert list(rows.values_list("id", flat=True)) == [old.id]
@@ -1742,3 +1742,78 @@ def test_numeric_ids_are_only_rekeyed_for_linkedin(workspace, connected_account)
     assert sorted(
         InboxMessage.objects.filter(social_account=connected_account).values_list("platform_message_id", flat=True)
     ) == ["7400000000000000001", "urn:li:comment:(urn:li:activity:9,7400000000000000001)"]
+
+
+def _stored_linkedin_comment(account, user, comment_id, *, hours_ago):
+    from apps.notifications.models import Notification
+
+    message = InboxMessage.objects.create(
+        workspace=account.workspace,
+        social_account=account,
+        platform_message_id=comment_id,
+        sender_name="Ada Lovelace",
+        sender_handle="urn:li:person:a",
+        sender_avatar_url="https://media.licdn.com/a.jpg",
+        body="Great post",
+        received_at=timezone.now() - timedelta(hours=hours_ago),
+    )
+    Notification.objects.create(
+        user=user,
+        event_type="new_inbox_message",
+        title="New Comment from Ada Lovelace",
+        body="Great post",
+        data={"message_id": str(message.id)},
+    )
+    return message
+
+
+@pytest.mark.django_db
+def test_linkedin_comments_lose_the_name_after_a_day_and_go_before_48_hours(workspace, user, connected_account):
+    from apps.notifications.models import Notification
+
+    account = _linkedin_company_account(workspace)
+    fresh = _stored_linkedin_comment(account, user, "fresh", hours_ago=22)
+    day_old = _stored_linkedin_comment(account, user, "day-old", hours_ago=24)
+    _stored_linkedin_comment(account, user, "expired", hours_ago=47.5)
+    other_platform = _stored_linkedin_comment(connected_account, user, "instagram", hours_ago=500)
+
+    with patch.object(InboxSyncEngine, "sync_all"):
+        InboxSyncEngine().run_cycle()
+
+    names = dict(InboxMessage.objects.values_list("platform_message_id", "sender_name"))
+    assert names == {"fresh": "Ada Lovelace", "day-old": "LinkedIn member", "instagram": "Ada Lovelace"}
+    day_old.refresh_from_db()
+    assert (day_old.sender_avatar_url, day_old.body) == ("", "Great post")
+    notified = {data["message_id"] for data in Notification.objects.values_list("data", flat=True)}
+    assert notified == {str(fresh.id), str(other_platform.id)}
+
+
+@pytest.mark.django_db
+def test_a_poll_does_not_bring_back_what_expired(workspace):
+    account = _linkedin_company_account(workspace)
+    engine = InboxSyncEngine()
+
+    engine._upsert_message(account, _linkedin_comment("expired", minutes_ago=48 * 60))
+    engine._upsert_message(account, _linkedin_comment("day-old", minutes_ago=24 * 60))
+    engine._upsert_message(account, _linkedin_comment("day-old", minutes_ago=24 * 60))
+
+    assert list(InboxMessage.objects.values_list("platform_message_id", "sender_name")) == [
+        ("day-old", "LinkedIn member")
+    ]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("polled_before", [False, True])
+def test_an_emptied_linkedin_inbox_still_notifies(workspace, polled_before):
+    account = _linkedin_company_account(workspace)
+    account.inbox_last_polled_at = timezone.now() - timedelta(days=2) if polled_before else None
+    account.save(update_fields=["inbox_last_polled_at"])
+
+    with (
+        patch("apps.inbox.tasks.get_provider") as get_provider,
+        patch.object(InboxSyncEngine, "_notify_new_message") as notify_new,
+    ):
+        get_provider.return_value.get_messages.return_value = [_linkedin_comment("new", minutes_ago=150)]
+        InboxSyncEngine().sync_all()
+
+    assert notify_new.called is polled_before
