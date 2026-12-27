@@ -43,6 +43,7 @@ from apps.composer.services import (
     base_content_snapshot,
     create_post,
     revert_approved_to_review,
+    reviewable_content_changed,
     set_instagram_options,
     sync_workspace_tags,
     transition_platform_post,
@@ -1569,11 +1570,22 @@ def _list_inbox_messages(args: dict, context: dict[str, Any]) -> dict:
     if message_type:
         qs = qs.filter(message_type=message_type)
     sa_id = args.get("social_account_id")
+    allowed = _inbox_allowed_account_ids(api_key)
+    sa_uuid = None
     if sa_id is not None:
         sa_uuid = _parse_uuid(sa_id, "social_account_id")
-        if sa_uuid not in set(_inbox_allowed_account_ids(api_key)):
+        if sa_uuid not in set(allowed):
             raise JsonRpcError(INVALID_PARAMS, "social_account_id is not in this API key's allowlist")
         qs = qs.filter(social_account_id=sa_uuid)
+    if offset == 0 and allowed:
+        # An agent reading the inbox from the top may be someone waiting on it:
+        # catch up the channels it reads, whose routine poll may be hours away,
+        # within the daily inbox share (an agent may repeat this read).
+        from apps.inbox.tasks import request_inbox_sync
+
+        request_inbox_sync(
+            api_key.workspace_id, account_ids=[sa_uuid] if sa_uuid is not None else allowed, respect_cap=True
+        )
     qs = qs.order_by("-received_at", "id")
 
     rows = list(qs[offset : offset + limit + 1])
@@ -1906,7 +1918,7 @@ def _update_post(args: dict, context: dict[str, Any]) -> dict:
         sync_workspace_tags(post.workspace, tags)
         # Same safety net as the composer and PATCH: edited content on an
         # approved post goes back to review.
-        if instagram_changed or base_content_snapshot(post) != orig_content:
+        if instagram_changed or reviewable_content_changed(post, orig_content):
             revert_approved_to_review(post)
     post.refresh_from_db()
     return _wrap_text(_serialize_post(post, context))

@@ -255,13 +255,15 @@ def edit_comment(request, workspace_id, post_id, comment_id):
 def delete_comment(request, workspace_id, post_id, comment_id):
     """Soft-delete a comment."""
     workspace = _get_workspace(request, workspace_id)
+    # Resolve the post before anything is mutated; the service then only finds
+    # a comment that belongs to it.
+    post = get_object_or_404(Post, id=post_id, workspace=workspace)
 
     try:
-        comment_service.delete_comment(comment_id, request.user, workspace)
+        comment_service.delete_comment(comment_id, request.user, workspace, post=post)
     except (ValueError, PermissionError) as e:
         return HttpResponse(str(e), status=400 if isinstance(e, ValueError) else 403)
 
-    post = get_object_or_404(Post, id=post_id, workspace=workspace)
     comments = comment_service.get_comments_for_post(post, request.user)
     return render(
         request,
@@ -289,11 +291,20 @@ def comment_attachment(request, workspace_id, post_id, comment_id):
     workspace = _get_workspace(request, workspace_id)
     post = get_object_or_404(Post, id=post_id, workspace=workspace)
     comment = get_object_or_404(
-        PostComment,
+        PostComment.objects.select_related("parent_comment"),
         id=comment_id,
         post=post,
         deleted_at__isnull=True,
     )
+
+    # The same rule get_comments_for_post applies to the text: a client never
+    # sees an internal comment, or anything threaded under one.
+    membership = request.workspace_membership
+    if membership and membership.workspace_role == "client":
+        internal = PostComment.Visibility.INTERNAL
+        parent = comment.parent_comment
+        if comment.visibility == internal or (parent is not None and parent.visibility == internal):
+            raise Http404("Comment not found.")
 
     if not comment.attachment:
         raise Http404("This comment has no attachment.")
@@ -385,14 +396,43 @@ def _word_diff(old_str, new_str):
     return out
 
 
+def _split_media_overrides(snapshot):
+    """``platform_posts`` rows without their own media, and that media by account.
+
+    Each platform's own media is diffed apart from the rest of its row. A
+    snapshot from before per-platform media has no ``media_override`` key,
+    which means the platform used the post's media, as an empty list does.
+    """
+    rows, media = [], {}
+    for row in snapshot.get("platform_posts", []):
+        row = dict(row)
+        media[row.get("social_account_id")] = (row.get("platform", ""), list(row.pop("media_override", None) or []))
+        rows.append(row)
+    return rows, media
+
+
 def _build_diff(old_snapshot, new_snapshot):
     """Build a structured diff between two version snapshots."""
+    from apps.credentials.models import PlatformCredential
+
+    old_rows, old_media = _split_media_overrides(old_snapshot)
+    new_rows, new_media = _split_media_overrides(new_snapshot)
+    platform_names = dict(PlatformCredential.Platform.choices)
+    platform_media_changes = []
+    for account_id in dict.fromkeys([*old_media, *new_media]):
+        platform, old_ids = old_media.get(account_id, ("", []))
+        platform, new_ids = new_media.get(account_id, (platform, []))
+        if old_ids != new_ids:
+            platform_media_changes.append(
+                {"platform": platform_names.get(platform, platform), "old": old_ids, "new": new_ids}
+            )
     diff = {
         "caption_changed": old_snapshot.get("caption", "") != new_snapshot.get("caption", ""),
         "caption_diff": _word_diff(old_snapshot.get("caption", ""), new_snapshot.get("caption", "")),
         "media_changed": old_snapshot.get("media", []) != new_snapshot.get("media", []),
         "media_old": old_snapshot.get("media", []),
         "media_new": new_snapshot.get("media", []),
-        "platforms_changed": old_snapshot.get("platform_posts", []) != new_snapshot.get("platform_posts", []),
+        "platform_media_changes": platform_media_changes,
+        "platforms_changed": old_rows != new_rows,
     }
     return diff

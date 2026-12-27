@@ -4,7 +4,9 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.test import RequestFactory
 from django.urls import reverse
 
-from apps.composer.views import preview
+from apps.composer.views import _preview_media_item, preview
+from apps.media_library.models import MediaAsset
+from apps.members.models import WorkspaceMembership
 from apps.social_accounts.models import SocialAccount
 
 from .test_unsplash import ComposerTestCase
@@ -25,6 +27,9 @@ class ComposerPreviewTests(ComposerTestCase):
     def _preview_post(self, data):
         request = self.factory.post(self.preview_url, data)
         request.user = self.user
+        # RequestFactory skips the middleware stack; preview now checks
+        # create_posts, which reads what RBACMiddleware would have attached.
+        request.workspace_membership = WorkspaceMembership.objects.get(user=self.user, workspace=self.workspace)
         SessionMiddleware(lambda req: None).process_request(request)
         request.session.save()
         return preview(request, self.workspace.id)
@@ -51,6 +56,17 @@ class ComposerPreviewTests(ComposerTestCase):
         self.assertIn("Facebook Page", content)
         self.assertIn("6600/63206", content)
         self.assertIn("Long preview caption. Long preview caption.", content)
+
+    def test_a_pdf_previews_as_its_thumbnail_and_links_to_the_file(self):
+        asset = MediaAsset(media_type="document", filename="deck.pdf", file="media_library/deck.pdf")
+        self.assertEqual(_preview_media_item(asset)["url"], "")  # no thumbnail yet: never the PDF in an <img>
+
+        asset.thumbnail = "media_library/thumb.jpg"
+        item = _preview_media_item(asset)
+
+        self.assertTrue(item["is_document"])
+        self.assertTrue(item["url"].endswith("thumb.jpg"))
+        self.assertTrue(item["file_url"].endswith("deck.pdf"))
 
     def test_preview_rejects_get_requests(self):
         response = self.client.get(
