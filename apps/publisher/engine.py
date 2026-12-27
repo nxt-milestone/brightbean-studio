@@ -1283,8 +1283,14 @@ class PublishEngine:
             if pp.post.platform_posts.filter(status=PlatformPost.Status.ON_HOLD).exists():
                 continue
             try:
+                # Claim it only if it is still this retry: someone may have taken
+                # the post off the schedule since the query above.
+                claimed = PlatformPost.objects.filter(
+                    id=pp.id, status=PlatformPost.Status.SCHEDULED, next_retry_at=pp.next_retry_at
+                ).update(status=PlatformPost.Status.PUBLISHING, updated_at=timezone.now())
+                if not claimed:
+                    continue
                 pp.status = PlatformPost.Status.PUBLISHING
-                pp.save(update_fields=["status", "updated_at"])
                 result = self._publish_platform_post(pp)
                 if result.get("async_publish"):
                     # Left in ``publishing`` on purpose — the confirmation sweep

@@ -999,7 +999,22 @@ def compose(request, workspace_id, post_id=None):
     )
     # Fresh drafts get "Submit for Approval"; posts already in the workflow
     # (changes-requested / rejected / approved-but-edited) get "Resubmit" instead.
-    show_submit_button = workflow_mode != "none" and not show_resubmit_button and not post_is_readonly
+    # nxt: submitting only moves draft channels, so it is offered only when there is
+    # one (or no channel yet, as on a new post).
+    has_draft_channel = not platform_post_list or any(pp.status == "draft" for pp in platform_post_list)
+    show_submit_button = (
+        workflow_mode != "none" and has_draft_channel and not show_resubmit_button and not post_is_readonly
+    )
+    # nxt: what the footer's save and schedule buttons act on, and what "Request
+    # changes" takes off the schedule: the channels this composer shows.
+    shown_channels = _gated_children(platform_post_list, account_filter)
+    save_button_label = (
+        "Save Draft" if not shown_channels or any(pp.status == "draft" for pp in shown_channels) else "Save changes"
+    )
+    scheduled_channels = [] if post_is_readonly else [pp for pp in shown_channels if pp.status == "scheduled"]
+    keeps_planned_date = not any(
+        pp.scheduled_at or pp.status == "scheduled" for pp in platform_post_list if pp not in scheduled_channels
+    )
     # Once the post is committed to publishing, the Schedule Post panel re-times
     # a live schedule; while still a draft it captures a *proposed* time on save.
     # Mirror _capture_proposed_publish_at's guard exactly (scheduled_at OR a
@@ -1124,6 +1139,9 @@ def compose(request, workspace_id, post_id=None):
         "template_data_json": json.dumps(template_data) if template_data else "null",
         "workflow_mode": workflow_mode,
         "show_submit_button": show_submit_button,
+        "save_button_label": save_button_label,
+        "scheduled_channels": scheduled_channels,
+        "keeps_planned_date": keeps_planned_date,
         "show_resubmit_button": show_resubmit_button,
         "approval_history": approval_history,
         "latest_feedback": latest_feedback,
