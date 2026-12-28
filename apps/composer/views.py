@@ -599,6 +599,10 @@ def _approval_gate_rejection(request, workspace, post_id, action):
     return None
 
 
+# nxt: „Edit in Studio" shows only while n8n still replaces the visual (the same list as in its „Seiten setzen" and
+# „Video setzen"). A scheduled post comes back with "Request changes".
+_STUDIO_STATUSES = frozenset({"draft", "pending_review", "changes_requested", "rejected", "approved"})
+
 # Actions that commit a post to publishing. A draft may still be waiting for
 # its media, so saving one is never blocked on it.
 _PUBLISH_COMMITTING_ACTIONS = frozenset(
@@ -1158,7 +1162,9 @@ def compose(request, workspace_id, post_id=None):
         "failed_platform_posts": failed_platform_posts,
         "failed_first_comments": failed_first_comments,
         "unsplash_enabled": bool(settings.UNSPLASH_ACCESS_KEY),
-        "studio_url": f"{settings.STUDIO_URL}/p/{post.id}" if post and settings.STUDIO_URL else "",
+        "studio_url": f"{settings.STUDIO_URL}/p/{post.id}"
+        if post and settings.STUDIO_URL and post.status in _STUDIO_STATUSES
+        else "",
         # The file picker offers what upload_media will accept (it validates by
         # the bytes, through the media library), PDFs included: LinkedIn publishes them as document posts.
         "media_input_accept": get_accepted_file_types("image", "video", "document"),
