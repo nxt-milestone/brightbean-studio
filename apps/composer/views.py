@@ -599,12 +599,12 @@ def _approval_gate_rejection(request, workspace, post_id, action):
     return None
 
 
-# Actions that commit a post to publishing. A draft may still be waiting for
-# its media, so saving one is never blocked on it.
 # nxt: „Edit in Studio" shows only while n8n still replaces the visual (the same list as in its „Seiten setzen" and
 # „Video setzen"). A scheduled post comes back with "Request changes".
 _STUDIO_STATUSES = frozenset({"draft", "pending_review", "changes_requested", "rejected", "approved"})
 
+# Actions that commit a post to publishing. A draft may still be waiting for
+# its media, so saving one is never blocked on it.
 _PUBLISH_COMMITTING_ACTIONS = frozenset(
     {
         "schedule",
