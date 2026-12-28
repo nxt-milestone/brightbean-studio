@@ -433,10 +433,10 @@
                     <p class="text-xs text-amber-700">This post is <span class="font-semibold">scheduled</span>. Saving changes will affect the scheduled post.</p>
                 </div>
                 {% elif post and post.status == 'changes_requested' %}
-                {# nxt: an agent or a colleague may be on it; an open page alone autosaves over their changes #}
+                {# nxt: an agent or a colleague may be on it, and the last save wins #}
                 <div class="border border-amber-200 bg-amber-50 rounded-xl p-3 flex items-start gap-2">
                     <svg class="w-4 h-4 text-amber-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z"/></svg>
-                    <p class="text-xs text-amber-700">This post has <span class="font-semibold">changes requested</span>. Someone else may be working on it. Please close this page unless you're making the changes.</p>
+                    <p class="text-xs text-amber-700">This post has <span class="font-semibold">changes requested</span>. Someone else may be working on it. Please don't edit it at the same time.</p>
                 </div>
                 {% elif post_is_readonly %}
                 <!-- Published / publishing: read-only; Clone to repost an editable copy -->
@@ -1780,10 +1780,10 @@
                 </button>
                 {% endif %}
 
-                <!-- Autosave indicator -->
+                <!-- Last save; an existing post shows nothing until then -->
                 <div id="autosave-status" class="text-xs text-stone-400 mr-auto hidden sm:flex items-center gap-1.5"{% if scheduled_channels and can_approve %} style="flex: 1 1 0; min-width: 3rem;"{% endif %}>
-                    <span class="w-1.5 h-1.5 rounded-full bg-stone-300" :class="{ 'bg-emerald-400': lastSaved }"></span>
-                    <span x-text="lastSaved ? 'Saved ' + lastSaved : 'Not saved yet'"></span>
+                    <span class="w-1.5 h-1.5 rounded-full bg-stone-300" :class="{ 'bg-emerald-400': lastSaved }"{% if post %} x-show="lastSaved" x-cloak{% endif %}></span>
+                    <span x-text="lastSaved ? 'Saved ' + lastSaved : '{% if not post %}Not saved yet{% endif %}'"></span>
                 </div>
                 <div class="mr-auto sm:hidden"></div>
 
@@ -1962,17 +1962,9 @@
 
 
         {% if not post_is_readonly %}
-        <!-- Auto-save trigger (every 30 seconds) -->
-        <!-- Tracks autosaved post ID to prevent duplicate drafts -->
-        <!-- A read-only post has nothing to save; the endpoint refuses it too. -->
+        {# nxt: no autosave. An open page wrote its old text over what an agent or a colleague had changed; only Save writes. #}
+        <!-- The post a new one became with its first save, for the preview -->
         <input type="hidden" name="_autosave_post_id" :value="autosavedPostId" form="composer-form">
-        <div id="autosave-trigger"
-             hx-post="{% if post %}{% url 'composer:autosave_edit' workspace_id=workspace.id post_id=post.id %}{% else %}{% url 'composer:autosave' workspace_id=workspace.id %}{% endif %}"
-             hx-trigger="every 30s"
-             hx-target="#autosave-status"
-             hx-include="#composer-form"
-             hx-swap="innerHTML"
-             style="display:none;"></div>
         {% endif %}
     </div>
 
@@ -2769,29 +2761,17 @@ function composerApp() {
                 this.$nextTick(() => this.triggerPreviewUpdate());
             }
 
-            // Listen for autosaved events to capture the post ID on first save
-            // This prevents duplicate drafts by reusing the same post on subsequent autosaves
-            document.body.addEventListener('autosaved', (e) => {
-                const detail = e.detail || {};
-                if (detail.postId && detail.isNew) {
-                    this.autosavedPostId = detail.postId;
-                    // Update the autosave trigger URL to use the edit endpoint
-                    const trigger = document.getElementById('autosave-trigger');
-                    if (trigger) {
-                        const editUrl = `/workspace/{{ workspace.id }}/compose/${detail.postId}/autosave/`;
-                        trigger.setAttribute('hx-post', editUrl);
-                        htmx.process(trigger);
-                    }
-                    // Also update the main form's action URL
-                    const form = document.getElementById('composer-form');
-                    if (form) {
-                        const editSaveUrl = `/workspace/{{ workspace.id }}/compose/${detail.postId}/save/`;
-                        form.setAttribute('hx-post', editSaveUrl);
-                        htmx.process(form);
-                    }
-                    // Update upload URL to attach media to the post directly
-                    this.uploadUrl = `/workspace/{{ workspace.id }}/compose/${detail.postId}/upload-media/`;
-                }
+            // nxt: a new post's first save gives it its ID; the next save edits that
+            // post instead of creating a second one.
+            document.body.addEventListener('postSaved', (e) => {
+                const postId = e.detail?.postId;
+                if (!postId || this.autosavedPostId) return;
+                this.autosavedPostId = postId;
+                const form = document.getElementById('composer-form');
+                form.setAttribute('hx-post', `/workspace/{{ workspace.id }}/compose/${postId}/save/`);
+                htmx.process(form);
+                // Update upload URL to attach media to the post directly
+                this.uploadUrl = `/workspace/{{ workspace.id }}/compose/${postId}/upload-media/`;
             });
 
             // Track whether a video is attached (enables "Choose from video").

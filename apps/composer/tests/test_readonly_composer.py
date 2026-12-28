@@ -30,7 +30,6 @@ PUBLISH_ANCHOR = 'id="publish-anchor"'
 SAVE_DRAFT_BTN = 'value="save_draft"'
 SUBMIT_BTN = 'value="submit_for_approval"'
 DELETE_BTN = "open-delete-modal"
-AUTOSAVE_TRIGGER = 'id="autosave-trigger"'
 
 
 def _make_workspace():
@@ -98,7 +97,6 @@ class ActionBarGatingTests(ReadonlyComposerTestsBase):
         body = resp.content.decode("utf-8")
         self.assertIn(PUBLISH_BTN, body)
         self.assertIn(SAVE_DRAFT_BTN, body)
-        self.assertIn(AUTOSAVE_TRIGGER, body)
 
     def test_published_hides_publish_and_save(self):
         post = self._make_post(PlatformPost.Status.PUBLISHED)
@@ -134,9 +132,12 @@ class ActionBarGatingTests(ReadonlyComposerTestsBase):
         body = self._compose(self._make_post(PlatformPost.Status.PUBLISHED)).content.decode("utf-8")
         self.assertIn(DELETE_BTN, body)
 
-    def test_readonly_post_stops_autosaving(self):
-        body = self._compose(self._make_post(PlatformPost.Status.PUBLISHED)).content.decode("utf-8")
-        self.assertNotIn(AUTOSAVE_TRIGGER, body)
+    def test_no_post_autosaves(self):
+        # nxt: an open page must not write its old text over someone else's changes.
+        new = self.client.get(reverse("composer:compose", kwargs={"workspace_id": self.ws.id}))
+        for resp in (new, *(self._compose(self._make_post(s)) for s in PlatformPost.Status.values)):
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("/autosave/", resp.content.decode("utf-8"))
 
     def test_readonly_post_hides_submit_for_approval(self):
         # With approvals on, a published post must not offer to re-enter the
