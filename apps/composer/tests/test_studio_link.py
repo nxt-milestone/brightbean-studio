@@ -72,5 +72,5 @@ class StudioLinkTests(TestCase):
         for status in PlatformPost.Status.values:
             with self.subTest(status=status):
                 self.post.platform_posts.update(status=status)
-                warned = "Someone else may be working on it." in self._edit().content.decode()
+                warned = "Someone may be working on it." in self._edit().content.decode()
                 self.assertEqual(warned, status == "changes_requested")
