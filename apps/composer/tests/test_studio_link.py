@@ -1,6 +1,6 @@
 """The composer's „Edit in Studio" link (nxt fork): a saved post opens its visual in our hosted HyperFrames Studio
 at <STUDIO_URL>/p/<post id>, which also starts a new visual when the post has none yet. No setting, no link; a post
-not saved yet has no ID to pass, so no link either."""
+not saved yet has no ID to pass, so no link either; nor does one whose visual a save could no longer replace."""
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -58,3 +58,11 @@ class StudioLinkTests(TestCase):
     def test_a_new_post_has_no_link(self):
         html = self.client.get(reverse("composer:compose", kwargs={"workspace_id": self.ws.id})).content.decode()
         self.assertNotIn(LABEL, html)
+
+    @override_settings(STUDIO_URL="https://studio.example.com")
+    def test_the_link_shows_only_while_a_save_can_replace_the_visual(self):
+        open_statuses = {"draft", "pending_review", "changes_requested", "rejected", "approved"}
+        for status in PlatformPost.Status.values:
+            with self.subTest(status=status):
+                self.post.platform_posts.update(status=status)
+                self.assertEqual(LABEL in self._edit().content.decode(), status in open_statuses)
